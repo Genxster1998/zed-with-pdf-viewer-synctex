@@ -35,10 +35,11 @@ use theme_settings::ThemeSettings;
 use ui::{ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*};
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
-    ItemId, ItemNavHistory, ItemSettings, Pane, ToolbarItemLocation, Workspace, WorkspaceId,
+    ItemId, ItemNavHistory, ItemSettings, Pane, Toast, ToolbarItemLocation, Workspace, WorkspaceId,
     delete_unloaded_items,
     invalid_item_view::InvalidItemView,
     item::{HighlightedText, Item, ItemEvent, ProjectItem, SerializableItem, TabContentParams},
+    notifications::NotificationId,
 };
 
 use crate::{
@@ -83,6 +84,8 @@ actions!(
         ScrollPageDown,
         /// Edit the current page number to jump to a page.
         GoToPage,
+        /// Reload the PDF from disk, for builds that happen outside the project.
+        Reload,
         /// Open the search bar.
         Search,
         /// Go to the next search result.
@@ -813,21 +816,25 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(worker) = PdfWorker::global().log_err() else {
-            cx.notify();
-            return;
-        };
         let document = self.pdf_item.read(cx).document().clone();
         let page_count = document.pages.len();
+        let document_id = document.id;
         let generation = search.generation;
-        for chunk_start in (0..page_count).step_by(SEARCH_CHUNK_PAGES) {
-            let pages = chunk_start..(chunk_start + SEARCH_CHUNK_PAGES).min(page_count);
-            let (tx, rx) = oneshot::channel();
-            worker.search(document.id, query.clone(), pages, move |result| {
-                tx.send(result).ok();
-            });
-            search.pending_chunks += 1;
-            search.chunk_tasks.push(cx.spawn(async move |this, cx| {
+        let chunk_count = page_count.div_ceil(SEARCH_CHUNK_PAGES);
+        search.pending_chunks = chunk_count;
+        // One chunk in flight at a time: the worker serves search jobs before render jobs,
+        // so handing it every chunk at once stalls scrolling until the whole document has
+        // been searched.
+        search.chunk_tasks.push(cx.spawn(async move |this, cx| {
+            for (index, chunk_start) in (0..page_count).step_by(SEARCH_CHUNK_PAGES).enumerate() {
+                let Some(worker) = PdfWorker::global().log_err() else {
+                    return;
+                };
+                let pages = chunk_start..(chunk_start + SEARCH_CHUNK_PAGES).min(page_count);
+                let (tx, rx) = oneshot::channel();
+                worker.search(document_id, query.clone(), pages, move |result| {
+                    tx.send(result).ok();
+                });
                 let matches = match rx.await {
                     Ok(Ok(matches)) => Some(matches),
                     Ok(Err(error)) => {
@@ -836,51 +843,53 @@ impl PdfView {
                     }
                     Err(_) => None,
                 };
-                this.update(cx, |this, cx| this.on_search_chunk(generation, matches, cx))
-                    .ok();
-            }));
-        }
+                let current = this
+                    .update(cx, |this, cx| {
+                        this.on_search_chunk(generation, matches, index + 1 == chunk_count, cx)
+                    })
+                    .unwrap_or(false);
+                // A newer query owns the search state now.
+                if !current {
+                    return;
+                }
+            }
+        }));
         cx.notify();
     }
 
-    /// Records the results of one searched page chunk, selecting the first match
-    /// at or after the page the search started on as soon as one arrives.
+    /// Records the results of one searched page chunk, and reports whether this is still
+    /// the current search, so a superseded chunk loop stops.
     fn on_search_chunk(
         &mut self,
         generation: u64,
         matches: Option<Vec<PageMatch>>,
+        done: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut to_select = None;
+        let mut current = false;
         if let Some(search) = self.search.as_mut()
             && search.generation == generation
         {
+            current = true;
             search.pending_chunks = search.pending_chunks.saturating_sub(1);
             if let Some(matches) = matches {
                 search.matches.extend(matches);
-                // Chunks complete in order, but match arrival is still ordered defensively.
-                search
-                    .matches
-                    .sort_by_key(|search_match| search_match.page_index);
             }
             if search.current.is_none() {
                 let start_page = search.start_page;
-                let search_done = search.pending_chunks == 0;
                 to_select = search
                     .matches
                     .iter()
                     .position(|search_match| search_match.page_index >= start_page)
-                    .or_else(|| {
-                        search_done
-                            .then_some(0)
-                            .filter(|_| !search.matches.is_empty())
-                    });
+                    .or_else(|| done.then_some(0).filter(|_| !search.matches.is_empty()));
             }
         }
         if let Some(index) = to_select {
             self.select_match(index, cx);
         }
         cx.notify();
+        current
     }
 
     /// Makes `index` the current match, scrolling it into view if needed.
@@ -1183,6 +1192,56 @@ impl PdfView {
         })
     }
 
+    /// Like [`Self::text_position_at`], but a pointer on a page past the end of its text
+    /// selects the nearest character, so a drag can cross a page break.
+    fn text_position_near(&self, window_point: Point<Pixels>) -> Option<TextPosition> {
+        if let Some(position) = self.text_position_at(window_point) {
+            return Some(position);
+        }
+        let anchor = self.page_point_at(window_point)?;
+        let PageTextsState::Loaded(chars) = self.texts.pages.get(&anchor.page_index)? else {
+            return None;
+        };
+        let last = chars.len().checked_sub(1)?;
+        Some(TextPosition {
+            page_index: anchor.page_index,
+            char_index: if anchor.y < 0. { 0 } else { last },
+        })
+    }
+
+    /// The characters of the word under `position`, for a double click.
+    fn word_selection(&self, position: TextPosition) -> Option<TextSelection> {
+        let PageTextsState::Loaded(chars) = self.texts.pages.get(&position.page_index)? else {
+            return None;
+        };
+        let is_word_char = |index: usize| {
+            chars
+                .get(index)
+                .is_some_and(|glyph| !glyph.character.is_whitespace())
+        };
+        if !is_word_char(position.char_index) {
+            return None;
+        }
+        let mut start = position.char_index;
+        while start > 0 && is_word_char(start - 1) {
+            start -= 1;
+        }
+        let mut end = position.char_index;
+        while is_word_char(end + 1) {
+            end += 1;
+        }
+        Some(TextSelection {
+            start: TextPosition {
+                page_index: position.page_index,
+                char_index: start,
+            },
+            end: TextPosition {
+                page_index: position.page_index,
+                char_index: end,
+            },
+        })
+    }
+
     /// The selected text, or `None` when nothing is selected.
     fn selected_text(&self) -> Option<String> {
         let selection = self.selection?;
@@ -1463,13 +1522,31 @@ impl PdfView {
         }
     }
 
-    fn toggle_sidebar_action(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar_action(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar_open = !self.sidebar_open;
         if self.sidebar_open {
             self.request_sidebar_data(self.sidebar_tab, cx);
+        } else {
+            self.release_thumbnails(window);
         }
         self.state_changed(cx);
         cx.notify();
+    }
+
+    /// Frees the sidebar's bitmaps when it is closed. They are requested again on the next
+    /// open, and holding one per page reserves atlas memory nothing draws.
+    fn release_thumbnails(&mut self, window: &mut Window) {
+        let Some(thumbnails) = self.thumbnails.take() else {
+            return;
+        };
+        for thumbnail in thumbnails.thumbnails.iter().flatten() {
+            window.drop_image(thumbnail.image.clone()).log_err();
+        }
     }
 
     fn toggle_dual_page_action(
@@ -1491,7 +1568,36 @@ impl PdfView {
         let Some(text) = self.selected_text() else {
             return;
         };
+        // Text is read for the pages that were on screen, so a selection reaching past them
+        // has holes in it; saying so beats handing over text that is quietly incomplete.
+        let whole_selection = self.selection.is_some_and(|selection| {
+            (selection.start.page_index..=selection.end.page_index).all(|page_index| {
+                matches!(
+                    self.texts.pages.get(&page_index),
+                    Some(PageTextsState::Loaded(_))
+                )
+            })
+        });
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if !whole_selection && let Some(workspace) = self.workspace.clone() {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<Copy>(),
+                            "Copied the pages that had loaded. Scroll the rest of the \
+                             selection into view to copy all of it.",
+                        )
+                        .autohide(),
+                        cx,
+                    );
+                })
+                .log_err();
+        }
+    }
+
+    fn reload_action(&mut self, _: &Reload, _: &mut Window, cx: &mut Context<Self>) {
+        self.pdf_item.update(cx, |item, cx| item.reload(cx));
     }
 
     fn reveal_in_file_manager(
@@ -1539,6 +1645,16 @@ impl PdfView {
             if self.pressed_link.is_none()
                 && let Some(position) = self.text_position_at(event.position)
             {
+                // A double click selects the word under the pointer instead of starting a
+                // drag that would select nothing.
+                if event.click_count >= 2
+                    && let Some(selection) = self.word_selection(position)
+                {
+                    self.selection = Some(selection);
+                    self.selection_drag = None;
+                    cx.notify();
+                    return;
+                }
                 self.selection_drag = Some(position);
                 self.selection = None;
                 cx.notify();
@@ -1585,7 +1701,7 @@ impl PdfView {
                 self.end_drag(cx);
                 return;
             }
-            if let Some(position) = self.text_position_at(event.position) {
+            if let Some(position) = self.text_position_near(event.position) {
                 let (start, end) = if position < anchor_position {
                     (position, anchor_position)
                 } else {
@@ -2589,6 +2705,7 @@ impl Render for PdfView {
                             .on_action(cx.listener(Self::search_dismiss_action))
                             .on_action(cx.listener(Self::toggle_sidebar_action))
                             .on_action(cx.listener(Self::toggle_dual_page_action))
+                            .on_action(cx.listener(Self::reload_action))
                             .on_action(cx.listener(Self::copy_action))
                             .on_action(cx.listener(Self::reveal_in_file_manager))
                             .id("pdf-pages")
