@@ -8,29 +8,35 @@
 //! convention as [`PageAnchor`](crate::layout::PageAnchor).
 
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
-    time::SystemTime,
+    rc::Rc,
+    time::{Duration, SystemTime},
 };
 
-use anyhow::{Context as _, Result, bail};
-use editor::Editor;
-use gpui::{App, AppContext as _, Context, Task, TaskExt as _, Window, actions};
+use anyhow::{Context as _, Result, bail, ensure};
+use editor::{Editor, EditorEvent};
+use gpui::{
+    App, AppContext as _, Context, EntityId, Subscription, Task, TaskExt as _, Window, actions,
+};
 use language::Point;
 use project::Project;
 use remote::{Interactive, RemoteClient};
 use util::ResultExt as _;
 use workspace::{OpenOptions, OpenVisible, Toast, Workspace, notifications::NotificationId};
 
-use crate::pdf_view::PdfView;
+use crate::{pdf_item::LocalPdfVersion, pdf_view::PdfView};
 
 actions!(
     pdf_viewer,
     [
         /// Show the text at the cursor in the PDF compiled from this LaTeX file, using SyncTeX.
         ShowInPdf,
+        /// Toggle automatic SyncTeX scrolling in a PDF beside the LaTeX editor.
+        ToggleFollowCursor,
     ]
 );
 
@@ -256,7 +262,7 @@ impl SyncTexCommand {
         pdf: &Path,
     ) -> Result<Self> {
         // SyncTeX ignores the column in practice, so it is left out (0).
-        let mut input = OsString::from(format!("{}:0:", row + 1));
+        let mut input = OsString::from(format!("{}:0:", u64::from(row) + 1));
         input.push(source);
         Self::new(
             remote_client,
@@ -286,6 +292,7 @@ impl SyncTexCommand {
         let output = util::command::new_command(&program)
             .args(&self.args)
             .envs(self.env)
+            .kill_on_drop(true)
             .output()
             .await
             .with_context(|| format!("couldn't run {}", program.display()))?;
@@ -428,22 +435,12 @@ fn candidate_pdfs(
     // A PDF rebuilt without SyncTeX keeps the `.synctex.gz` of the earlier build next to
     // it, whose boxes point into that earlier build. Those PDFs still open, but last, and
     // `show_in_pdf` warns about them.
-    let is_stale = |pdf: &Path| {
-        let synctex_modified = files
-            .modified(&pdf.with_extension("synctex.gz"))
-            .or_else(|| files.modified(&pdf.with_extension("synctex")));
-        let Some((synctex_modified, pdf_modified)) = synctex_modified.zip(files.modified(pdf))
-        else {
-            return false;
-        };
-        pdf_modified > synctex_modified
-    };
     let mut seen = HashSet::new();
     let mut candidates: Vec<(PathBuf, bool)> = candidates
         .into_iter()
         .filter(|pdf| seen.insert(pdf.clone()) && files.is_file(pdf) && has_synctex_data(pdf))
         .map(|pdf| {
-            let stale = is_stale(&pdf);
+            let stale = is_stale(&pdf, files);
             (pdf, stale)
         })
         .collect();
@@ -452,11 +449,192 @@ fn candidate_pdfs(
     candidates
 }
 
+fn is_stale(pdf: &Path, files: &impl FileListing) -> bool {
+    let synctex_modified = files
+        .modified(&pdf.with_extension("synctex.gz"))
+        .or_else(|| files.modified(&pdf.with_extension("synctex")));
+    let Some((synctex_modified, pdf_modified)) = synctex_modified.zip(files.modified(pdf)) else {
+        return false;
+    };
+    pdf_modified > synctex_modified
+}
+
+#[derive(PartialEq, Eq)]
+struct SyncTexBuild {
+    pdf: LocalPdfVersion,
+    compressed_sync: Option<LocalPdfVersion>,
+    uncompressed_sync: Option<LocalPdfVersion>,
+}
+
+impl SyncTexBuild {
+    async fn read(fs: &dyn fs::Fs, pdf: &Path) -> Result<Self> {
+        Ok(Self {
+            pdf: LocalPdfVersion::read(fs, pdf)
+                .await?
+                .context("the PDF disappeared during forward search")?,
+            compressed_sync: LocalPdfVersion::read(fs, &pdf.with_extension("synctex.gz")).await?,
+            uncompressed_sync: LocalPdfVersion::read(fs, &pdf.with_extension("synctex")).await?,
+        })
+    }
+}
+
 fn show_message(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
     workspace.show_toast(
         Toast::new(NotificationId::unique::<ShowInPdf>(), message).autohide(),
         cx,
     );
+}
+
+#[derive(Default)]
+struct FollowCursor {
+    enabled: bool,
+    editor: Option<EntityId>,
+    subscription: Option<Subscription>,
+    location: Option<SourceLocation>,
+    pending: Option<Task<()>>,
+}
+
+pub(crate) fn register_follow_cursor(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    let follow = Rc::new(RefCell::new(FollowCursor::default()));
+    workspace.register_action({
+        let follow = follow.clone();
+        move |workspace, _: &ToggleFollowCursor, _, cx| {
+            let enabled = {
+                let mut follow = follow.borrow_mut();
+                follow.enabled = !follow.enabled;
+                follow.enabled
+            };
+            follow_active_editor(&follow, workspace, cx);
+            show_message(
+                workspace,
+                if enabled {
+                    "PDF follow cursor enabled"
+                } else {
+                    "PDF follow cursor disabled"
+                }
+                .to_string(),
+                cx,
+            );
+        }
+    });
+    cx.subscribe_self(move |workspace, event, cx| {
+        if matches!(event, workspace::Event::ActiveItemChanged) {
+            follow_active_editor(&follow, workspace, cx);
+        }
+    })
+    .detach();
+}
+
+fn follow_active_editor(
+    follow: &Rc<RefCell<FollowCursor>>,
+    workspace: &Workspace,
+    cx: &mut Context<Workspace>,
+) {
+    let mut state = follow.borrow_mut();
+    let editor = if state.enabled {
+        workspace.active_item_as::<Editor>(cx)
+    } else {
+        None
+    };
+    let editor_id = editor.as_ref().map(|editor| editor.entity_id());
+    if state.editor == editor_id {
+        return;
+    }
+    state.editor = editor_id;
+    state.pending = None;
+    state.location = None;
+    state.subscription = editor.as_ref().map(|editor| {
+        let follow = Rc::downgrade(follow);
+        cx.subscribe(editor, move |workspace, editor, event, cx| {
+            if matches!(event, EditorEvent::SelectionsChanged { local: true })
+                && let Some(follow) = follow.upgrade()
+            {
+                follow_selection(&mut follow.borrow_mut(), workspace, &editor, cx);
+            }
+        })
+    });
+    if let Some(editor) = editor {
+        follow_selection(&mut state, workspace, &editor, cx);
+    }
+}
+
+fn follow_selection(
+    state: &mut FollowCursor,
+    workspace: &Workspace,
+    editor: &gpui::Entity<Editor>,
+    cx: &mut Context<Workspace>,
+) {
+    let location = editor
+        .update(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton()?;
+            editor_location(editor, cx)
+        })
+        .filter(|location| {
+            location
+                .path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("tex"))
+        });
+    if state.location == location {
+        return;
+    }
+    state.pending = None;
+    state.location = location.clone();
+    let Some(SourceLocation { path, row }) = location else {
+        return;
+    };
+
+    let remote_client = workspace.project().read(cx).remote_client();
+    let remote_client = remote_client.as_ref().map(|client| client.read(cx));
+    let commands: Vec<_> = workspace
+        .panes()
+        .iter()
+        .filter_map(|pane| pane.read(cx).active_item()?.downcast::<PdfView>())
+        .filter_map(|view| {
+            let command =
+                SyncTexCommand::view(remote_client, &path, row, &view.read(cx).path_on_host(cx))
+                    .log_err()?;
+            Some((view.downgrade(), command))
+        })
+        .collect();
+    if commands.is_empty() {
+        return;
+    }
+
+    let timer = cx.background_executor().timer(Duration::from_millis(250));
+    state.pending = Some(cx.spawn(async move |workspace, cx| {
+        timer.await;
+        for (view, command) in commands {
+            if let Ok(output) = cx.background_spawn(command.run()).await {
+                let boxes = parse_view_output(&output);
+                if !boxes.is_empty() {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            if workspace.panes().iter().any(|pane| {
+                                pane.read(cx)
+                                    .active_item()
+                                    .is_some_and(|item| item.item_id() == view.entity_id())
+                            }) {
+                                view.update(cx, |view, cx| view.reveal_boxes(boxes, cx))
+                                    .log_err();
+                            }
+                        })
+                        .log_err();
+                }
+            }
+        }
+    }));
+}
+
+fn editor_location(editor: &Editor, cx: &mut Context<Editor>) -> Option<SourceLocation> {
+    Some(SourceLocation {
+        path: editor.target_file_abs_path(cx)?,
+        row: editor
+            .selections
+            .newest::<Point>(&editor.display_snapshot(cx))
+            .head()
+            .row,
+    })
 }
 
 /// Handles [`ShowInPdf`]: finds the PDF line of the cursor in the active editor and
@@ -470,17 +648,32 @@ pub(crate) fn show_in_pdf(
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         return;
     };
-    let Some((source, row)) = editor.update(cx, |editor, cx| {
-        let row = editor
-            .selections
-            .newest::<Point>(&editor.display_snapshot(cx))
-            .head()
-            .row;
-        Some((editor.target_file_abs_path(cx)?, row))
-    }) else {
+    let Some(SourceLocation { path: source, row }) =
+        editor.update(cx, |editor, cx| editor_location(editor, cx))
+    else {
         return;
     };
+    let search = forward_search(workspace, source, row, None, window, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        if let Err(error) = search.await {
+            workspace.update_in(cx, |workspace, _, cx| {
+                show_message(workspace, format!("{error:#}"), cx);
+            })?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
 
+/// Finds and reveals the PDF location for a zero-based source row.
+pub fn forward_search(
+    workspace: &mut Workspace,
+    source: PathBuf,
+    row: u32,
+    pdf: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Result<()>> {
     // PDFs shown in a pane come first, then the other open ones.
     let mut open_pdfs = Vec::new();
     for active in [true, false] {
@@ -500,8 +693,38 @@ pub(crate) fn show_in_pdf(
     // Remote projects are searched through their worktrees, and `synctex` runs on the
     // remote machine; local ones are searched on disk in the background.
     let project = workspace.project().read(cx);
-    let commands: Task<Vec<(PathBuf, bool, SyncTexCommand)>> = match project.remote_client() {
-        Some(remote_client) => {
+    let local_output = pdf
+        .as_ref()
+        .filter(|_| project.is_local())
+        .map(|path| (project.fs().clone(), path.clone()));
+    let commands: Task<Vec<(PathBuf, bool, SyncTexCommand)>> = match (pdf, project.remote_client())
+    {
+        (Some(pdf), remote_client) => {
+            let command = match SyncTexCommand::view(
+                remote_client.as_ref().map(|client| client.read(cx)),
+                &source,
+                row,
+                &pdf,
+            ) {
+                Ok(command) => command,
+                Err(error) => return Task::ready(Err(error)),
+            };
+            if remote_client.is_some() {
+                let stale = is_stale(&pdf, &ProjectFiles { project, cx });
+                Task::ready(vec![(pdf, stale, command)])
+            } else {
+                cx.background_spawn(async move {
+                    let stale = is_stale(
+                        &pdf,
+                        &LocalFiles {
+                            root: pdf.parent().unwrap_or(Path::new("")),
+                        },
+                    );
+                    vec![(pdf, stale, command)]
+                })
+            }
+        }
+        (None, Some(remote_client)) => {
             let remote_client = remote_client.read(cx);
             let files = ProjectFiles { project, cx };
             Task::ready(
@@ -515,7 +738,7 @@ pub(crate) fn show_in_pdf(
                     .collect(),
             )
         }
-        None => {
+        (None, None) => {
             let root = project
                 .find_project_path(&source, cx)
                 .and_then(|project_path| project.worktree_for_id(project_path.worktree_id, cx))
@@ -535,6 +758,10 @@ pub(crate) fn show_in_pdf(
     };
 
     cx.spawn_in(window, async move |workspace, cx| {
+        let build = match &local_output {
+            Some((fs, pdf)) => Some(SyncTexBuild::read(fs.as_ref(), pdf).await?),
+            None => None,
+        };
         let commands = commands.await;
         let found = cx
             .background_spawn(async move {
@@ -560,30 +787,36 @@ pub(crate) fn show_in_pdf(
                 }
             })
             .await;
-        workspace.update_in(cx, |workspace, window, cx| match found {
-            Ok(Some((pdf, boxes, stale))) => {
-                reveal_in_pdf(workspace, pdf, boxes, window, cx);
-                if stale {
-                    show_message(
-                        workspace,
-                        "This PDF is newer than its SyncTeX data, so the jump may be off. \
-                         Rebuild it with SyncTeX enabled, for example `latexmk -pdf -synctex=1`."
-                            .to_string(),
-                        cx,
-                    );
-                }
-            }
-            Ok(None) => show_message(
-                workspace,
+        let Some((pdf, boxes, stale)) = found.context("SyncTeX failed")? else {
+            bail!(
                 "No PDF with SyncTeX data contains this line. Build it with SyncTeX enabled, \
                  for example `latexmk -pdf -synctex=1`."
-                    .to_string(),
-                cx,
-            ),
-            Err(error) => show_message(workspace, format!("SyncTeX failed: {error:#}"), cx),
-        })
+            );
+        };
+        if let (Some((fs, pdf)), Some(build)) = (&local_output, &build) {
+            ensure!(
+                &SyncTexBuild::read(fs.as_ref(), pdf).await? == build,
+                "the PDF or SyncTeX data changed during forward search. Run forward search again."
+            );
+        }
+        let version = build.map(|build| build.pdf);
+        let reveal = workspace.update_in(cx, |workspace, window, cx| {
+            reveal_in_pdf(workspace, pdf, boxes, version, window, cx)
+        })?;
+        reveal.await?;
+        if stale {
+            workspace.update_in(cx, |workspace, _, cx| {
+                show_message(
+                    workspace,
+                    "This PDF is newer than its SyncTeX data, so the jump may be off. \
+                     Rebuild it with SyncTeX enabled, for example `latexmk -pdf -synctex=1`."
+                        .to_string(),
+                    cx,
+                );
+            })?;
+        }
+        Ok(())
     })
-    .detach_and_log_err(cx);
 }
 
 /// Scrolls the tab showing `pdf` to `boxes`, opening it beside the editor if needed.
@@ -592,9 +825,10 @@ fn reveal_in_pdf(
     workspace: &mut Workspace,
     pdf: PathBuf,
     boxes: Vec<PdfBox>,
+    version: Option<LocalPdfVersion>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) {
+) -> Task<Result<()>> {
     for pane in workspace.panes().to_vec() {
         let view = pane
             .read(cx)
@@ -606,8 +840,7 @@ fn reveal_in_pdf(
                     pane.activate_item(index, false, false, window, cx);
                 }
             });
-            view.update(cx, |view, cx| view.reveal_boxes(boxes, cx));
-            return;
+            return view.update(cx, |view, cx| view.reveal_synctex_boxes(boxes, version, cx));
         }
     }
 
@@ -618,37 +851,30 @@ fn reveal_in_pdf(
         .iter()
         .find(|pane| **pane != active_pane)
         .cloned();
-    let open = match (
-        workspace.project().read(cx).find_project_path(&pdf, cx),
-        other_pane,
-    ) {
-        (Some(project_path), Some(pane)) => {
-            workspace.open_path(project_path, Some(pane.downgrade()), false, window, cx)
-        }
-        (Some(project_path), None) => workspace.split_path(project_path, window, cx),
-        (None, _) => workspace.open_abs_path(
-            pdf,
-            OpenOptions {
-                visible: Some(OpenVisible::None),
-                focus: Some(false),
-                ..Default::default()
-            },
-            window,
-            cx,
-        ),
-    };
-    cx.spawn_in(window, async move |_, cx| {
-        let item = open.await?;
-        cx.update(|window, cx| {
-            if let Some(view) = item.downcast::<PdfView>() {
-                view.update(cx, |view, cx| view.reveal_boxes(boxes, cx));
+    let project_path =
+        Workspace::project_path_for_path(workspace.project().clone(), &pdf, false, cx);
+    let other_pane = other_pane.map(|pane| pane.downgrade());
+    cx.spawn_in(window, async move |workspace, cx| {
+        let (_worktree, project_path) = project_path.await?;
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            if let Some(pane) = other_pane.filter(|pane| pane.upgrade().is_some()) {
+                workspace.open_path(project_path, Some(pane), false, window, cx)
+            } else {
+                workspace.split_path(project_path, window, cx)
             }
+        })?;
+        let item = open.await?;
+        let reveal = cx.update(|window, cx| {
             if let Some(focused) = focused {
                 window.focus(&focused, cx);
             }
-        })
+            let view = item
+                .downcast::<PdfView>()
+                .context("couldn't open the PDF viewer")?;
+            anyhow::Ok(view.update(cx, |view, cx| view.reveal_synctex_boxes(boxes, version, cx)))
+        })??;
+        reveal.await
     })
-    .detach_and_log_err(cx);
 }
 
 /// Opens the result of an inverse search, preferring a pane that already shows the

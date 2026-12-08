@@ -362,16 +362,17 @@ fn main() {
 
     let (open_listener, mut open_rx) = OpenListener::new();
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let failed_single_instance_check = !*zed_env_vars::ZED_STATELESS
+        && crate::zed::listen_for_cli_connections(open_listener.clone()).is_err()
+        && *release_channel::RELEASE_CHANNEL != ReleaseChannel::Dev;
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS
         || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
     {
         false
     } else {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        {
-            crate::zed::listen_for_cli_connections(open_listener.clone()).is_err()
-        }
-
         #[cfg(target_os = "windows")]
         {
             !crate::zed::windows_only_instance::handle_single_instance(open_listener.clone(), &args)
@@ -1172,6 +1173,12 @@ impl RequestedPaths {
     }
 
     fn of_cli_request(request: &cli::CliRequest, cx: &App) -> Option<Self> {
+        if let cli::CliRequest::ForwardSearch { source, .. } = request {
+            return Some(Self {
+                paths: vec![source.to_string_lossy().into_owned()],
+                reuses_windows: true,
+            });
+        }
         let cli::CliRequest::Open {
             urls,
             paths,

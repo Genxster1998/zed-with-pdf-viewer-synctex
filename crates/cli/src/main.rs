@@ -132,6 +132,12 @@ struct Args {
     /// (windows, displays, frame scheduling, cursor), for debugging.
     #[arg(long)]
     debug_state: bool,
+    /// Reveal a one-based LaTeX source line in its compiled PDF using SyncTeX.
+    #[arg(long, value_name = "FILE:LINE", conflicts_with_all = ["paths_with_position", "diff", "wait", "debug_state", "add", "new", "existing", "reuse", "classic", "dev_container"])]
+    forward_search: Option<String>,
+    /// Use this compiled PDF for --forward-search.
+    #[arg(long, value_name = "PDF", requires = "forward_search", value_hint = clap::ValueHint::FilePath)]
+    pdf: Option<PathBuf>,
     /// Open the project in a dev container.
     ///
     /// Automatically triggers "Reopen in Dev Container" if a `.devcontainer/`
@@ -157,6 +163,28 @@ struct Args {
     /// by having Zed act like netcat communicating over a Unix socket.
     #[arg(long, hide = true)]
     askpass: Option<String>,
+}
+
+fn forward_search_request(location: &str, pdf: Option<&Path>) -> anyhow::Result<CliRequest> {
+    let (source, line) = location
+        .rsplit_once(':')
+        .filter(|(source, _)| !source.is_empty())
+        .context("--forward-search expects FILE:LINE")?;
+    let row = line
+        .parse::<u32>()
+        .ok()
+        .and_then(|line| line.checked_sub(1))
+        .context("--forward-search expects a positive line number")?;
+    let source = Path::new(source)
+        .canonicalize()
+        .with_context(|| format!("opening SyncTeX source {source:?}"))?;
+    let pdf = pdf
+        .map(|pdf| {
+            pdf.canonicalize()
+                .with_context(|| format!("opening SyncTeX PDF {pdf:?}"))
+        })
+        .transpose()?;
+    Ok(CliRequest::ForwardSearch { source, row, pdf })
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -294,6 +322,38 @@ mod tests {
         let result = f();
         env::set_current_dir(old_cwd)?;
         result
+    }
+
+    #[test]
+    fn test_forward_search_arguments() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source chapter.tex");
+        let pdf = directory.path().join("compiled book.pdf");
+        fs::write(&source, "")?;
+        fs::write(&pdf, "")?;
+        let location = format!("{}:42", source.display());
+        let args = Args::try_parse_from([
+            OsStr::new("zed"),
+            OsStr::new("--forward-search"),
+            OsStr::new(&location),
+            OsStr::new("--pdf"),
+            pdf.as_os_str(),
+        ])?;
+        let request = forward_search_request(
+            args.forward_search.as_deref().context("missing location")?,
+            args.pdf.as_deref(),
+        )?;
+        assert!(matches!(
+            request,
+            CliRequest::ForwardSearch {
+                source: actual_source,
+                row: 41,
+                pdf: Some(actual_pdf),
+            } if actual_source == source.canonicalize()? && actual_pdf == pdf.canonicalize()?
+        ));
+        assert!(forward_search_request(&format!("{}:0", source.display()), None).is_err());
+        assert!(Args::try_parse_from(["zed", "--pdf", "book.pdf"]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -541,6 +601,12 @@ fn run() -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
 
+    let forward_search = args
+        .forward_search
+        .as_deref()
+        .map(|location| forward_search_request(location, args.pdf.as_deref()))
+        .transpose()?;
+
     let (server, server_name) =
         IpcOneShotServer::<IpcHandshake>::new().context("Handshake before Zed spawn")?;
     let url = format!("zed-cli://{server_name}");
@@ -691,11 +757,14 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
-                tx.send(if args.debug_state {
+                let request = if let Some(forward_search) = forward_search {
+                    forward_search
+                } else if args.debug_state {
                     CliRequest::DebugState
                 } else {
                     open_request
-                })?;
+                };
+                tx.send(request)?;
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -714,6 +783,10 @@ fn run() -> Result<()> {
                     }
                 }
 
+                anyhow::ensure!(
+                    args.forward_search.is_none(),
+                    "Zed disconnected before reporting the SyncTeX result"
+                );
                 Ok(())
             }
         })
@@ -909,10 +982,7 @@ mod linux {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| paths::data_dir().clone());
 
-            let sock_path = data_dir.join(format!(
-                "zed-{}.sock",
-                *release_channel::RELEASE_CHANNEL_NAME
-            ));
+            let sock_path = data_dir.join(cli::socket_name(&release_channel::RELEASE_CHANNEL_NAME));
             let sock = UnixDatagram::unbound()?;
             if sock.connect(&sock_path).is_err() {
                 self.boot_background(ipc_url, user_data_dir)?;

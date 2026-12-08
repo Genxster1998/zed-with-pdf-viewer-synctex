@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -16,10 +17,11 @@ use futures::channel::oneshot;
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, Corners, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
-    ImageSource, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
-    RenderImage, ScrollEvent, SharedString, Style, Styled, Subscription, Task, WeakEntity, Window,
-    actions, div, fill, hsla, img, outline, point, px, size,
+    ImageSource, InspectorElementId, InteractiveElement, IntoElement, LayoutId, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PinchEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Style, Styled,
+    Subscription, Task, WeakEntity, Window, actions, div, fill, hsla, img, list, outline, point,
+    px, size,
 };
 use image::{Frame, RgbaImage};
 use kkpdf_zed::{
@@ -47,7 +49,7 @@ use crate::{
         MAX_ZOOM, MIN_ZOOM, PAGE_GAP, PageAnchor, PageLayout, PageSpread, TileRect, ZOOM_STEP,
         ZoomMode, raster_size, tiles_intersecting,
     },
-    pdf_item::{PdfItem, PdfItemEvent},
+    pdf_item::{LocalPdfVersion, PdfItem, PdfItemEvent},
     persistence::PdfViewerDb,
     scroll::PdfScrollHandle,
     synctex::{self, PdfBox},
@@ -129,8 +131,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const SEARCH_CHUNK_PAGES: usize = 16;
 /// Width of the sidebar.
 const SIDEBAR_WIDTH: Pixels = px(280.);
-/// Pages whose thumbnails are rendered per worker job.
-const THUMBNAIL_CHUNK_PAGES: usize = 16;
+const THUMBNAIL_PREFETCH_PAGES: usize = 2;
 /// Width of rendered thumbnails, in device pixels.
 const THUMBNAIL_WIDTH: u32 = 128;
 /// Space between text selection rectangles, in points, that still counts as one line.
@@ -332,20 +333,22 @@ enum OutlineState {
     Loaded(Vec<OutlineEntry>),
 }
 
-/// A rendered thumbnail in the sidebar.
-struct Thumbnail {
-    image: Arc<RenderImage>,
-    width: u32,
-    height: u32,
+struct ThumbnailsState {
+    list: ListState,
+    visible: Range<usize>,
+    /// Failed pages are cached as `None` until they scroll out of range.
+    images: HashMap<usize, Option<Arc<RenderImage>>>,
+    pending: Option<Task<()>>,
 }
 
-/// The document's thumbnails, fetched on first use in page chunks.
-struct ThumbnailsState {
-    /// One entry per page, `None` until its thumbnail has been rendered.
-    thumbnails: Vec<Option<Thumbnail>>,
-    /// Chunks still to be awaited for the current document version.
-    pending_chunks: usize,
-    chunk_tasks: Vec<Task<()>>,
+impl ThumbnailsState {
+    fn wanted_pages(&self) -> Range<usize> {
+        if self.visible.is_empty() {
+            return self.visible.clone();
+        }
+        self.visible.start.saturating_sub(THUMBNAIL_PREFETCH_PAGES)
+            ..(self.visible.end + THUMBNAIL_PREFETCH_PAGES).min(self.list.item_count())
+    }
 }
 
 /// The document's annotations, fetched on first use and after every reload.
@@ -471,8 +474,11 @@ impl PdfView {
             }
         })
         .detach();
-        cx.on_release_in(window, |this, window, _| this.tiles.clear(window))
-            .detach();
+        cx.on_release_in(window, |this, window, _| {
+            this.tiles.clear(window);
+            this.release_thumbnails(window);
+        })
+        .detach();
 
         Self {
             pdf_item,
@@ -525,6 +531,7 @@ impl PdfView {
     ) {
         match event {
             PdfItemEvent::FileHandleChanged => cx.emit(PdfViewEvent::TitleChanged),
+            PdfItemEvent::ReloadFailed(_) => return,
             // Old tiles stay cached and keep being drawn as placeholders until the
             // re-rendered tiles arrive, so a reload doesn't flash.
             PdfItemEvent::Reloaded => {
@@ -533,10 +540,14 @@ impl PdfView {
                 // new version when it is next shown.
                 self.outline = None;
                 self.annotations = None;
-                if let Some(thumbnails) = self.thumbnails.take() {
-                    for thumbnail in thumbnails.thumbnails.iter().flatten() {
-                        window.drop_image(thumbnail.image.clone()).log_err();
-                    }
+                self.release_thumbnails(window);
+                let page_count = self.page_count(cx);
+                if let Some(state) = &self.thumbnails {
+                    let mut scroll_top = state.list.logical_scroll_top();
+                    state.list.reset(page_count);
+                    scroll_top.item_ix = scroll_top.item_ix.min(page_count.saturating_sub(1));
+                    scroll_top.offset_in_item = Pixels::ZERO;
+                    state.list.scroll_to(scroll_top);
                 }
                 if self.sidebar_open {
                     self.request_sidebar_data(self.sidebar_tab, cx);
@@ -679,13 +690,14 @@ impl PdfView {
     ) {
         let viewport = self.scroll.viewport_bounds().size;
         let visible = Bounds::new(self.scroll.scroll_position(), viewport);
-        let on_screen = self.layout.as_ref().is_some_and(|layout| {
-            [top_left, bottom_right].into_iter().all(|anchor| {
-                layout
-                    .position_of(anchor)
-                    .is_some_and(|position| visible.contains(&position))
-            })
-        });
+        let on_screen = self.layout_generation == self.pdf_item.read(cx).generation()
+            && self.layout.as_ref().is_some_and(|layout| {
+                [top_left, bottom_right].into_iter().all(|anchor| {
+                    layout
+                        .position_of(anchor)
+                        .is_some_and(|position| visible.contains(&position))
+                })
+            });
         if !on_screen {
             // Applied after layout, so it also works for a view that was just opened.
             self.pending_anchor = Some((
@@ -694,6 +706,32 @@ impl PdfView {
             ));
             self.state_changed(cx);
         }
+    }
+
+    pub(crate) fn reveal_synctex_boxes(
+        &mut self,
+        boxes: Vec<PdfBox>,
+        version: Option<LocalPdfVersion>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let Some(version) = version else {
+            self.reveal_boxes(boxes, cx);
+            return Task::ready(Ok(()));
+        };
+        let reload = self
+            .pdf_item
+            .update(cx, |item, cx| item.wait_for_local_version(version, cx));
+        cx.spawn(async move |view, cx| {
+            reload.await?;
+            view.update(cx, |view, cx| {
+                anyhow::ensure!(
+                    view.pdf_item.read(cx).shows_local_version(version),
+                    "the PDF changed during forward search. Run forward search again."
+                );
+                view.reveal_boxes(boxes, cx);
+                Ok(())
+            })?
+        })
     }
 
     /// Highlights `boxes` for a moment, first scrolling the first one a third of the way
@@ -963,7 +1001,15 @@ impl PdfView {
     fn request_sidebar_data(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         match tab {
             SidebarTab::Outline => self.request_outline(cx),
-            SidebarTab::Thumbnails => self.request_thumbnails(cx),
+            SidebarTab::Thumbnails => {
+                let page_count = self.page_count(cx);
+                self.thumbnails.get_or_insert_with(|| ThumbnailsState {
+                    list: ListState::new(page_count, ListAlignment::Top, px(320.)),
+                    visible: 0..0,
+                    images: HashMap::new(),
+                    pending: None,
+                });
+            }
             SidebarTab::Annotations => self.request_annotations(cx),
         }
     }
@@ -1008,81 +1054,103 @@ impl PdfView {
         cx.notify();
     }
 
-    /// Fetches thumbnails of every page in chunks, unless already being read.
-    fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
-        if self.thumbnails.is_some() {
-            return;
-        }
-        let (document, generation) = {
-            let item = self.pdf_item.read(cx);
-            (item.document().clone(), item.generation())
-        };
-        let page_count = document.pages.len();
-        let mut state = ThumbnailsState {
-            thumbnails: (0..page_count).map(|_| None).collect(),
-            pending_chunks: 0,
-            chunk_tasks: Vec::new(),
-        };
-        if let Some(worker) = PdfWorker::global().log_err() {
-            for chunk_start in (0..page_count).step_by(THUMBNAIL_CHUNK_PAGES) {
-                let pages = chunk_start..(chunk_start + THUMBNAIL_CHUNK_PAGES).min(page_count);
-                let (tx, rx) = oneshot::channel();
-                worker.thumbnails(document.id, pages, THUMBNAIL_WIDTH, move |result| {
-                    tx.send(result).ok();
-                });
-                state.pending_chunks += 1;
-                state.chunk_tasks.push(cx.spawn(async move |this, cx| {
-                    let thumbnails = match rx.await {
-                        Ok(Ok(thumbnails)) => thumbnails,
-                        Ok(Err(error)) => {
-                            log::error!("failed to render PDF thumbnails: {error:#}");
-                            Vec::new()
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    this.update(cx, |this, cx| {
-                        this.on_thumbnails_chunk(generation, thumbnails, cx)
-                    })
-                    .ok();
-                }));
-            }
-        }
-        self.thumbnails = Some(state);
-        cx.notify();
-    }
-
-    /// Records the thumbnails of one rendered page chunk.
-    fn on_thumbnails_chunk(
+    fn update_thumbnail_range(
         &mut self,
         generation: u64,
-        thumbnails: Vec<kkpdf_zed::PageThumbnail>,
+        visible: Range<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pdf_item.read(cx).generation() != generation {
+        if !self.sidebar_open
+            || self.sidebar_tab != SidebarTab::Thumbnails
+            || self.pdf_item.read(cx).generation() != generation
+        {
             return;
         }
-        let Some(state) = self.thumbnails.as_mut() else {
+        let Some(state) = &mut self.thumbnails else {
             return;
         };
-        state.pending_chunks = state.pending_chunks.saturating_sub(1);
-        for thumbnail in thumbnails {
-            let image = kkpdf_zed::RenderedTile {
-                width: thumbnail.width,
-                height: thumbnail.height,
-                bgra: thumbnail.bgra,
-            };
-            let Some(rendered) = render_image(image) else {
-                continue;
-            };
-            if let Some(slot) = state.thumbnails.get_mut(thumbnail.page_index) {
-                *slot = Some(Thumbnail {
-                    image: Arc::new(rendered),
-                    width: thumbnail.width,
-                    height: thumbnail.height,
-                });
+        state.visible = visible;
+        let wanted = state.wanted_pages();
+        state.images.retain(|page_index, image| {
+            if wanted.contains(page_index) {
+                true
+            } else {
+                if let Some(image) = image.take() {
+                    window.drop_image(image).log_err();
+                }
+                false
             }
+        });
+        self.request_next_thumbnail(cx);
+    }
+
+    fn request_next_thumbnail(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.thumbnails else {
+            return;
+        };
+        if state.pending.is_some() {
+            return;
         }
-        cx.notify();
+        let wanted = state.wanted_pages();
+        let Some(page_index) = state
+            .visible
+            .clone()
+            .chain(wanted)
+            .find(|index| !state.images.contains_key(index))
+        else {
+            return;
+        };
+        let Some(worker) = PdfWorker::global().log_err() else {
+            return;
+        };
+        let item = self.pdf_item.read(cx);
+        let generation = item.generation();
+
+        // The worker serves thumbnail jobs before page tiles. Yield after each
+        // page and choose again in case the user has scrolled somewhere else.
+        let (sender, receiver) = oneshot::channel();
+        worker.thumbnails(
+            item.document().id,
+            page_index..page_index + 1,
+            THUMBNAIL_WIDTH,
+            move |result| {
+                drop(sender.send(result));
+            },
+        );
+        state.pending = Some(cx.spawn(async move |this, cx| {
+            let thumbnail = match receiver.await {
+                Ok(Ok(thumbnails)) => thumbnails.into_iter().next(),
+                Ok(Err(error)) => {
+                    log::error!("failed to render PDF thumbnail: {error:#}");
+                    None
+                }
+                Err(_) => None,
+            };
+            this.update(cx, |this, cx| {
+                let Some(state) = &mut this.thumbnails else {
+                    return;
+                };
+                state.pending = None;
+                if this.pdf_item.read(cx).generation() == generation
+                    && state.wanted_pages().contains(&page_index)
+                {
+                    let image = thumbnail
+                        .and_then(|thumbnail| {
+                            render_image(RenderedTile {
+                                width: thumbnail.width,
+                                height: thumbnail.height,
+                                bgra: thumbnail.bgra,
+                            })
+                        })
+                        .map(Arc::new);
+                    state.images.insert(page_index, image);
+                    cx.notify();
+                }
+                this.request_next_thumbnail(cx);
+            })
+            .log_err();
+        }));
     }
 
     /// Fetches the document's annotations unless already known or being read.
@@ -1542,14 +1610,12 @@ impl PdfView {
         cx.notify();
     }
 
-    /// Frees the sidebar's bitmaps when it is closed. They are requested again on the next
-    /// open, and holding one per page reserves atlas memory nothing draws.
     fn release_thumbnails(&mut self, window: &mut Window) {
-        let Some(thumbnails) = self.thumbnails.take() else {
-            return;
-        };
-        for thumbnail in thumbnails.thumbnails.iter().flatten() {
-            window.drop_image(thumbnail.image.clone()).log_err();
+        if let Some(state) = &mut self.thumbnails {
+            state.visible = 0..0;
+            for image in state.images.drain().filter_map(|(_, image)| image) {
+                window.drop_image(image).log_err();
+            }
         }
     }
 
@@ -2345,8 +2411,8 @@ impl PdfView {
                 .icon_size(IconSize::Small)
                 .toggle_state(self.sidebar_tab == tab)
                 .tooltip(Tooltip::text(tooltip))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_sidebar_tab(tab, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_sidebar_tab(tab, window, cx);
                 }))
         };
         let tabs = h_flex()
@@ -2381,10 +2447,8 @@ impl PdfView {
                 IconButton::new("pdf-sidebar-close", IconName::Close)
                     .icon_size(IconSize::Small)
                     .tooltip(move |_, cx| Tooltip::for_action("Hide Sidebar", &ToggleSidebar, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_open = false;
-                        this.state_changed(cx);
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar_action(&ToggleSidebar, window, cx);
                     })),
             );
 
@@ -2426,33 +2490,7 @@ impl PdfView {
                 // sidebar rather than nothing, so the layout doesn't jump.
                 None => div().into_any_element(),
             },
-            SidebarTab::Thumbnails => {
-                match &self.thumbnails {
-                    Some(state) => {
-                        let current_page = self.current_page();
-                        div()
-                            .id("pdf-sidebar-thumbnails")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_2()
-                            .child(v_flex().gap_2().children(
-                                state.thumbnails.iter().enumerate().map(
-                                    |(page_index, thumbnail)| {
-                                        self.render_thumbnail_entry(
-                                            page_index,
-                                            thumbnail.as_ref(),
-                                            current_page == page_index,
-                                            cx,
-                                        )
-                                    },
-                                ),
-                            ))
-                            .into_any_element()
-                    }
-                    None => div().into_any_element(),
-                }
-            }
+            SidebarTab::Thumbnails => self.render_thumbnail_list(cx),
             SidebarTab::Annotations => {
                 match &self.annotations {
                     Some(AnnotationsState::Fetching { .. }) => {
@@ -2494,7 +2532,10 @@ impl PdfView {
     }
 
     /// Shows a sidebar page, fetching its data on first use.
-    fn show_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+    fn show_sidebar_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_tab == SidebarTab::Thumbnails && tab != SidebarTab::Thumbnails {
+            self.release_thumbnails(window);
+        }
         self.sidebar_tab = tab;
         let was_open = self.sidebar_open;
         self.sidebar_open = true;
@@ -2554,29 +2595,77 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn render_thumbnail_entry(
-        &self,
-        page_index: usize,
-        thumbnail: Option<&Thumbnail>,
-        active: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_thumbnail_list(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(state) = &self.thumbnails else {
+            return div().into_any_element();
+        };
+        let render_row = cx.weak_entity();
+        let update_range = cx.weak_entity();
+        let list_state = state.list.clone();
+        let previous_range = state.visible.clone();
+        let generation = self.pdf_item.read(cx).generation();
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                list(state.list.clone(), move |page_index, _, cx| {
+                    render_row
+                        .update(cx, |view, cx| view.render_thumbnail_entry(page_index, cx))
+                        .unwrap_or_else(|_| div().into_any_element())
+                })
+                .flex_1()
+                .p_2(),
+            )
+            .on_children_prepainted(move |_, window, cx| {
+                let viewport = list_state.viewport_bounds();
+                let first = list_state.logical_scroll_top().item_ix;
+                let last = (first..list_state.item_count())
+                    .take_while(|index| {
+                        list_state
+                            .bounds_for_item(*index)
+                            .is_some_and(|bounds| bounds.top() < viewport.bottom())
+                    })
+                    .last();
+                let visible = first..last.map_or(first, |index| index + 1);
+                if visible != previous_range {
+                    let update_range = update_range.clone();
+                    // List prepaint has the new row bounds, but dropping atlas
+                    // images and scheduling work must wait until after the draw.
+                    window.defer(cx, move |window, cx| {
+                        update_range
+                            .update(cx, |view, cx| {
+                                view.update_thumbnail_range(generation, visible, window, cx);
+                            })
+                            .log_err();
+                    });
+                }
+            })
+            .id("pdf-sidebar-thumbnails")
+            .into_any_element()
+    }
+
+    fn render_thumbnail_entry(&self, page_index: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(page) = self.pdf_item.read(cx).document().pages.get(page_index) else {
+            return div().into_any_element();
+        };
         let colors = cx.theme().colors();
         let page_number = page_index + 1;
+        let active = self.current_page() == page_index;
         let thumbnail_width = SIDEBAR_WIDTH - px(32.);
-        let (image, height) = match thumbnail {
-            Some(thumbnail) => {
-                let scale = f32::from(thumbnail_width) / thumbnail.width as f32;
-                (
-                    Some(thumbnail.image.clone()),
-                    px(thumbnail.height as f32 * scale).max(px(32.)),
-                )
-            }
-            None => (None, thumbnail_width * 792. / 612.),
-        };
+        let height = (thumbnail_width * (page.height / page.width.max(1.)))
+            .max(px(32.))
+            .min(px(384.));
+        let image = self
+            .thumbnails
+            .as_ref()
+            .and_then(|state| state.images.get(&page_index))
+            .and_then(|image| image.clone());
         div()
             .id(("pdf-thumbnail", page_index))
             .w_full()
+            .pb_2()
             .flex()
             .flex_col()
             .items_center()

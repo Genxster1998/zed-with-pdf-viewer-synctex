@@ -74,6 +74,11 @@ pub enum CliRequest {
     },
     /// Print a diagnostic snapshot of the app's GPUI and platform state.
     DebugState,
+    ForwardSearch {
+        source: PathBuf,
+        row: u32,
+        pdf: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +96,11 @@ pub enum CliResponse {
 /// Note that in the main zed binary, this variable is unset after it's read for the first time,
 /// therefore it should always be accessed through the `FORCE_CLI_MODE` static.
 pub const FORCE_CLI_MODE_ENV_VAR_NAME: &str = "ZED_FORCE_CLI_MODE";
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn socket_name(release_channel: &str) -> String {
+    format!("zed-pdf-{release_channel}.sock")
+}
 
 /// Abstracts the transport for sending CLI responses (Zed → CLI).
 ///

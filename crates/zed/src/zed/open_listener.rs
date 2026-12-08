@@ -418,7 +418,7 @@ pub fn listen_for_cli_connections(opener: OpenListener) -> Result<()> {
     use release_channel::RELEASE_CHANNEL_NAME;
     use std::os::unix::net::UnixDatagram;
 
-    let sock_path = paths::data_dir().join(format!("zed-{}.sock", *RELEASE_CHANNEL_NAME));
+    let sock_path = paths::data_dir().join(cli::socket_name(&RELEASE_CHANNEL_NAME));
     // remove the socket if the process listening on it has died
     if let Err(e) = UnixDatagram::unbound()?.connect(&sock_path)
         && e.kind() == std::io::ErrorKind::ConnectionRefused
@@ -693,6 +693,57 @@ pub async fn handle_cli_request(
             // We handle this case in a situation-specific way in
             // resolve_open_behavior
             debug_panic!("unexpected SetOpenBehavior message");
+        }
+        CliRequest::ForwardSearch { source, row, pdf } => {
+            let result = async {
+                let paths = std::slice::from_ref(&source);
+                let options = OpenOptions::default();
+                let (window, workspace) = if let Some(target) = workspace::find_existing_workspace(
+                    paths,
+                    &options,
+                    &project::ProjectHost::Local,
+                    cx,
+                ) {
+                    (target.window, target.workspace)
+                } else {
+                    let OpenResult {
+                        window,
+                        workspace,
+                        opened_items,
+                    } = cx
+                        .update(|cx| workspace::open_paths(paths, app_state, options, cx))
+                        .await?;
+                    opened_items
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .context("couldn't open the SyncTeX source")??;
+                    (window, workspace)
+                };
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        if multi_workspace.workspace() != &workspace {
+                            multi_workspace.activate(workspace.clone(), None, window, cx);
+                        }
+                        workspace.update(cx, |workspace, cx| {
+                            pdf_viewer::forward_search(workspace, source, row, pdf, window, cx)
+                        })
+                    })?
+                    .await
+            }
+            .await;
+            let status = match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    responses
+                        .send(CliResponse::Stderr {
+                            message: format!("{error:#}"),
+                        })
+                        .log_err();
+                    1
+                }
+            };
+            responses.send(CliResponse::Exit { status }).log_err();
         }
         CliRequest::DebugState => {
             // Deliberately does not activate the app: activation redraws

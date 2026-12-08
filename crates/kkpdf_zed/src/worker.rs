@@ -37,6 +37,25 @@ pub struct DocumentInfo {
     pub title: Option<String>,
 }
 
+/// Keeps an open Pdfium document alive until this handle is dropped.
+pub struct DocumentHandle {
+    worker: &'static PdfWorker,
+    info: Arc<DocumentInfo>,
+}
+
+impl DocumentHandle {
+    /// Accesses metadata that can be shared independently of the open document.
+    pub fn info(&self) -> &Arc<DocumentInfo> {
+        &self.info
+    }
+}
+
+impl Drop for DocumentHandle {
+    fn drop(&mut self) {
+        self.worker.close(self.info.id);
+    }
+}
+
 /// A request to rasterize one rectangular tile of a page.
 ///
 /// The page is scaled by `scale` device pixels per PDF point, and the tile covers
@@ -300,6 +319,20 @@ impl PdfWorker {
             id,
             bytes,
             reply: Box::new(reply),
+        });
+    }
+
+    /// Parses a PDF whose lifetime is tied to the returned handle.
+    pub fn open_owned(
+        &'static self,
+        bytes: Vec<u8>,
+        reply: impl FnOnce(Result<DocumentHandle>) + Send + 'static,
+    ) {
+        self.open(bytes, move |result| {
+            reply(result.map(|info| DocumentHandle {
+                worker: self,
+                info: Arc::new(info),
+            }));
         });
     }
 
@@ -958,6 +991,7 @@ fn page_thumbnails(
         let page = document.page(page_index)?;
         let config = PdfRenderConfig::new()
             .set_target_width(width as i32)
+            .set_maximum_height(width.saturating_mul(2).min(MAX_TILE_EDGE) as i32)
             .set_format(PdfBitmapFormat::BGRA)
             .set_reverse_byte_order(false)
             .set_clear_color(PdfColor::WHITE)
