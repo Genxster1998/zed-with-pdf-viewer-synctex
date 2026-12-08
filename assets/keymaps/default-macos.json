@@ -1706,7 +1706,20 @@
       "cmd-up": "pdf_viewer::FirstPage",
       "cmd-down": "pdf_viewer::LastPage",
       "ctrl-g": "pdf_viewer::GoToPage",
+      "cmd-f": "pdf_viewer::Search",
+      "cmd-shift-o": "pdf_viewer::ToggleSidebar",
+      "cmd-shift-d": "pdf_viewer::ToggleDualPage",
+      "cmd-c": "pdf_viewer::Copy",
       "cmd-k r": "editor::RevealInFileManager",
+    },
+  },
+  {
+    "context": "PdfSearchBar",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "pdf_viewer::SearchNext",
+      "shift-enter": "pdf_viewer::SearchPrevious",
+      "escape": "pdf_viewer::SearchDismiss",
     },
   },
   {

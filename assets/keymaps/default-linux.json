@@ -1654,7 +1654,19 @@
       "ctrl-home": "pdf_viewer::FirstPage",
       "ctrl-end": "pdf_viewer::LastPage",
       "ctrl-g": "pdf_viewer::GoToPage",
+      "ctrl-f": "pdf_viewer::Search",
+      "ctrl-shift-o": "pdf_viewer::ToggleSidebar",
+      "ctrl-shift-d": "pdf_viewer::ToggleDualPage",
+      "ctrl-c": "pdf_viewer::Copy",
       "ctrl-k r": "editor::RevealInFileManager",
+    },
+  },
+  {
+    "context": "PdfSearchBar",
+    "bindings": {
+      "enter": "pdf_viewer::SearchNext",
+      "shift-enter": "pdf_viewer::SearchPrevious",
+      "escape": "pdf_viewer::SearchDismiss",
     },
   },
   {

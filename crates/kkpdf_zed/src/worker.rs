@@ -6,6 +6,8 @@
 //! receive results through callbacks. Render jobs are served newest-first, because
 //! the most recent request is the one that matches what is on screen right now,
 //! and jobs whose [`RenderTicket`] was dropped are skipped without rendering.
+//! Search jobs cover a bounded range of pages, so the worker interleaves them
+//! with renders instead of blocking the screen for a whole document.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -84,6 +86,99 @@ pub struct PageLink {
     pub target: LinkTarget,
 }
 
+/// A rectangle on a page, in points from the page's top-left corner as shown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One search result: the page it was found on and the rectangles it spans,
+/// one per line of text the result covers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageMatch {
+    pub page_index: usize,
+    pub rects: Vec<PageRect>,
+}
+
+/// One entry of the document's outline (bookmarks), flattened depth-first in
+/// reading order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutlineEntry {
+    pub title: String,
+    /// 0 for a top-level entry, 1 for its children, and so on.
+    pub level: u16,
+    pub target: LinkTarget,
+}
+
+/// One character of a page's text, with its rectangle in display points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageChar {
+    pub character: char,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// A page rendered small, for the thumbnail sidebar, in BGRA order like tiles.
+#[derive(Debug, Clone)]
+pub struct PageThumbnail {
+    pub page_index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// The kinds of annotations the viewer lists. Annotations that are part of the
+/// page's plumbing, like links and form widgets, are not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationKind {
+    Note,
+    FreeText,
+    Highlight,
+    Underline,
+    Squiggly,
+    StrikeOut,
+    Square,
+    Circle,
+    Stamp,
+    Ink,
+    Other,
+}
+
+impl AnnotationKind {
+    /// The name shown in the annotation list.
+    pub fn label(self) -> &'static str {
+        match self {
+            AnnotationKind::Note => "Note",
+            AnnotationKind::FreeText => "Text",
+            AnnotationKind::Highlight => "Highlight",
+            AnnotationKind::Underline => "Underline",
+            AnnotationKind::Squiggly => "Squiggly",
+            AnnotationKind::StrikeOut => "Strikeout",
+            AnnotationKind::Square => "Rectangle",
+            AnnotationKind::Circle => "Ellipse",
+            AnnotationKind::Stamp => "Stamp",
+            AnnotationKind::Ink => "Ink",
+            AnnotationKind::Other => "Annotation",
+        }
+    }
+}
+
+/// An annotation found in the document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationEntry {
+    pub page_index: usize,
+    pub kind: AnnotationKind,
+    /// The annotation's text, which is empty for purely visual markup.
+    pub contents: String,
+    /// The annotation's rectangle, in display points, if it has one.
+    pub rect: Option<PageRect>,
+}
+
 /// Cancels the associated render job when dropped, unless it already ran.
 #[derive(Debug)]
 pub struct RenderTicket {
@@ -110,6 +205,31 @@ enum Job {
         page_index: usize,
         reply: Reply<Vec<PageLink>>,
     },
+    Search {
+        document: DocumentId,
+        query: String,
+        pages: std::ops::Range<usize>,
+        reply: Reply<Vec<PageMatch>>,
+    },
+    Outline {
+        document: DocumentId,
+        reply: Reply<Vec<OutlineEntry>>,
+    },
+    Text {
+        document: DocumentId,
+        page_index: usize,
+        reply: Reply<Vec<PageChar>>,
+    },
+    Thumbnails {
+        document: DocumentId,
+        pages: std::ops::Range<usize>,
+        width: u32,
+        reply: Reply<Vec<PageThumbnail>>,
+    },
+    Annotations {
+        document: DocumentId,
+        reply: Reply<Vec<AnnotationEntry>>,
+    },
     Render {
         request: TileRequest,
         cancelled: Arc<AtomicBool>,
@@ -119,7 +239,7 @@ enum Job {
 
 #[derive(Default)]
 struct Queue {
-    /// Open, close and link jobs, served first and in order.
+    /// Open, close, link, search and outline jobs, served first and in order.
     control: VecDeque<Job>,
     /// Render jobs, served newest-first.
     renders: Vec<Job>,
@@ -198,6 +318,78 @@ impl PdfWorker {
         self.push_control(Job::Links {
             document,
             page_index,
+            reply: Box::new(reply),
+        });
+    }
+
+    /// Finds every occurrence of `query` in `pages`, case-insensitively.
+    /// The viewer searches in small ranges like this, so the worker keeps
+    /// serving renders between them.
+    pub fn search(
+        &self,
+        document: DocumentId,
+        query: String,
+        pages: std::ops::Range<usize>,
+        reply: impl FnOnce(Result<Vec<PageMatch>>) + Send + 'static,
+    ) {
+        self.push_control(Job::Search {
+            document,
+            query,
+            pages,
+            reply: Box::new(reply),
+        });
+    }
+
+    /// Reads the document's outline (bookmarks) in reading order.
+    pub fn outline(
+        &self,
+        document: DocumentId,
+        reply: impl FnOnce(Result<Vec<OutlineEntry>>) + Send + 'static,
+    ) {
+        self.push_control(Job::Outline {
+            document,
+            reply: Box::new(reply),
+        });
+    }
+
+    /// Reads the characters of a page with their rectangles, for text selection.
+    pub fn text(
+        &self,
+        document: DocumentId,
+        page_index: usize,
+        reply: impl FnOnce(Result<Vec<PageChar>>) + Send + 'static,
+    ) {
+        self.push_control(Job::Text {
+            document,
+            page_index,
+            reply: Box::new(reply),
+        });
+    }
+
+    /// Renders `pages` as thumbnails of the given pixel width.
+    pub fn thumbnails(
+        &self,
+        document: DocumentId,
+        pages: std::ops::Range<usize>,
+        width: u32,
+        reply: impl FnOnce(Result<Vec<PageThumbnail>>) + Send + 'static,
+    ) {
+        self.push_control(Job::Thumbnails {
+            document,
+            pages,
+            width,
+            reply: Box::new(reply),
+        });
+    }
+
+    /// Reads the annotations of every page, in reading order.
+    pub fn annotations(
+        &self,
+        document: DocumentId,
+        reply: impl FnOnce(Result<Vec<AnnotationEntry>>) + Send + 'static,
+    ) {
+        self.push_control(Job::Annotations {
+            document,
             reply: Box::new(reply),
         });
     }
@@ -313,6 +505,55 @@ fn run(pdfium: &Pdfium, queue: &(Mutex<Queue>, Condvar)) {
                     .and_then(|document| page_links(document, page_index));
                 reply(result);
             }
+            Job::Search {
+                document,
+                query,
+                pages,
+                reply,
+            } => {
+                let result = documents
+                    .get_mut(&document)
+                    .context("document is not open")
+                    .and_then(|document| search_pages(document, &query, pages));
+                reply(result);
+            }
+            Job::Outline { document, reply } => {
+                let result = documents
+                    .get_mut(&document)
+                    .context("document is not open")
+                    .and_then(document_outline);
+                reply(result);
+            }
+            Job::Text {
+                document,
+                page_index,
+                reply,
+            } => {
+                let result = documents
+                    .get_mut(&document)
+                    .context("document is not open")
+                    .and_then(|document| page_chars(document, page_index));
+                reply(result);
+            }
+            Job::Thumbnails {
+                document,
+                pages,
+                width,
+                reply,
+            } => {
+                let result = documents
+                    .get_mut(&document)
+                    .context("document is not open")
+                    .and_then(|document| page_thumbnails(document, pages, width));
+                reply(result);
+            }
+            Job::Annotations { document, reply } => {
+                let result = documents
+                    .get_mut(&document)
+                    .context("document is not open")
+                    .and_then(document_annotations);
+                reply(result);
+            }
             Job::Render {
                 request,
                 cancelled,
@@ -425,7 +666,8 @@ fn to_display_points(page: &PdfPage<'_>, x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x as f32 / SUBDIVISIONS, y as f32 / SUBDIVISIONS))
 }
 
-/// A link target before its coordinates are converted, which needs the target page.
+/// The target a link or bookmark points to, in the coordinates of the page it
+/// names, before those coordinates are converted to display points.
 enum PageCoordinates {
     Page {
         page_index: usize,
@@ -433,6 +675,94 @@ enum PageCoordinates {
         y: Option<f32>,
     },
     Uri(String),
+}
+
+/// Where a destination, or the URI action a link or bookmark carries instead,
+/// leads.
+fn target_coordinates(
+    destination: Option<PdfDestination<'_>>,
+    action: Option<&PdfAction<'_>>,
+) -> Option<PageCoordinates> {
+    if let Some(destination) = destination {
+        let target_page = destination.page_index().ok()?;
+        let (x, y) = match destination.view_settings() {
+            Ok(PdfDestinationViewSettings::SpecificCoordinatesAndZoom(x, y, _)) => {
+                (x.map(|x| x.value), y.map(|y| y.value))
+            }
+            Ok(
+                PdfDestinationViewSettings::FitPageHorizontallyToWindow(y)
+                | PdfDestinationViewSettings::FitBoundsHorizontallyToWindow(y),
+            ) => (None, y.map(|y| y.value)),
+            Ok(
+                PdfDestinationViewSettings::FitPageVerticallyToWindow(x)
+                | PdfDestinationViewSettings::FitBoundsVerticallyToWindow(x),
+            ) => (x.map(|x| x.value), None),
+            Ok(PdfDestinationViewSettings::FitPageToRectangle(rect)) => {
+                (Some(rect.left().value), Some(rect.top().value))
+            }
+            _ => (None, None),
+        };
+        return Some(PageCoordinates::Page {
+            page_index: target_page as usize,
+            x,
+            y,
+        });
+    }
+    match action {
+        Some(PdfAction::Uri(action)) => match action.uri() {
+            Ok(uri) if !uri.trim().is_empty() => Some(PageCoordinates::Uri(uri.trim().to_string())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Converts a target's coordinates, which are in the page it points to, into
+/// display points. Skips targets outside the document.
+fn resolve_target(document: &mut OpenDocument<'_>, target: PageCoordinates) -> Option<LinkTarget> {
+    match target {
+        PageCoordinates::Uri(uri) => Some(LinkTarget::Uri(uri)),
+        PageCoordinates::Page { page_index, .. }
+            if page_index >= document.document.pages().len() as usize =>
+        {
+            None
+        }
+        PageCoordinates::Page {
+            page_index,
+            x: None,
+            y: None,
+        } => Some(LinkTarget::Page {
+            page_index,
+            x: None,
+            y: None,
+        }),
+        PageCoordinates::Page {
+            page_index,
+            x: target_x,
+            y: target_y,
+        } => {
+            // On an unrotated page each display coordinate depends only on the
+            // matching page coordinate, so a missing one can be filled in and dropped.
+            let converted = document.page(page_index).ok().and_then(|page| {
+                to_display_points(page, target_x.unwrap_or(0.), target_y.unwrap_or(0.))
+            });
+            let (display_x, display_y) = converted.unzip();
+            Some(LinkTarget::Page {
+                page_index,
+                x: target_x.and(display_x),
+                y: target_y.and(display_y),
+            })
+        }
+    }
+}
+
+/// The destination of a link or bookmark, following a GoTo action's destination
+/// when the object itself doesn't carry one.
+fn action_destination<'a>(action: Option<&'a PdfAction<'a>>) -> Option<PdfDestination<'a>> {
+    match action {
+        Some(PdfAction::LocalDestination(action)) => action.destination().ok(),
+        _ => None,
+    }
 }
 
 fn page_links(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<PageLink>> {
@@ -450,45 +780,8 @@ fn page_links(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<
                 continue;
             };
             let action = link.action();
-            let action_destination = match &action {
-                Some(PdfAction::LocalDestination(action)) => action.destination().ok(),
-                _ => None,
-            };
-            let destination = link.destination().or(action_destination);
-            let target = if let Some(destination) = destination {
-                let Ok(target_page) = destination.page_index() else {
-                    continue;
-                };
-                let (x, y) = match destination.view_settings() {
-                    Ok(PdfDestinationViewSettings::SpecificCoordinatesAndZoom(x, y, _)) => {
-                        (x.map(|x| x.value), y.map(|y| y.value))
-                    }
-                    Ok(
-                        PdfDestinationViewSettings::FitPageHorizontallyToWindow(y)
-                        | PdfDestinationViewSettings::FitBoundsHorizontallyToWindow(y),
-                    ) => (None, y.map(|y| y.value)),
-                    Ok(
-                        PdfDestinationViewSettings::FitPageVerticallyToWindow(x)
-                        | PdfDestinationViewSettings::FitBoundsVerticallyToWindow(x),
-                    ) => (x.map(|x| x.value), None),
-                    Ok(PdfDestinationViewSettings::FitPageToRectangle(rect)) => {
-                        (Some(rect.left().value), Some(rect.top().value))
-                    }
-                    _ => (None, None),
-                };
-                PageCoordinates::Page {
-                    page_index: target_page as usize,
-                    x,
-                    y,
-                }
-            } else if let Some(PdfAction::Uri(action)) = &action {
-                match action.uri() {
-                    Ok(uri) if !uri.trim().is_empty() => {
-                        PageCoordinates::Uri(uri.trim().to_string())
-                    }
-                    _ => continue,
-                }
-            } else {
+            let destination = link.destination().or(action_destination(action.as_ref()));
+            let Some(target) = target_coordinates(destination, action.as_ref()) else {
                 continue;
             };
             found.push((
@@ -501,39 +794,10 @@ fn page_links(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<
         }
     }
 
-    // Destinations are in the coordinates of the page they point to.
-    let page_count = document.document.pages().len() as usize;
     let mut links = Vec::with_capacity(found.len());
     for (x, y, width, height, target) in found {
-        let target = match target {
-            PageCoordinates::Uri(uri) => LinkTarget::Uri(uri),
-            PageCoordinates::Page { page_index, .. } if page_index >= page_count => continue,
-            PageCoordinates::Page {
-                page_index,
-                x: None,
-                y: None,
-            } => LinkTarget::Page {
-                page_index,
-                x: None,
-                y: None,
-            },
-            PageCoordinates::Page {
-                page_index,
-                x: target_x,
-                y: target_y,
-            } => {
-                // On an unrotated page each display coordinate depends only on the
-                // matching page coordinate, so a missing one can be filled in and dropped.
-                let converted = document.page(page_index).ok().and_then(|page| {
-                    to_display_points(page, target_x.unwrap_or(0.), target_y.unwrap_or(0.))
-                });
-                let (display_x, display_y) = converted.unzip();
-                LinkTarget::Page {
-                    page_index,
-                    x: target_x.and(display_x),
-                    y: target_y.and(display_y),
-                }
-            }
+        let Some(target) = resolve_target(document, target) else {
+            continue;
         };
         links.push(PageLink {
             x,
@@ -544,4 +808,244 @@ fn page_links(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<
         });
     }
     Ok(links)
+}
+
+/// Finds every occurrence of `query` in `pages`, case-insensitively, with one
+/// rectangle per line of text a result covers.
+fn search_pages(
+    document: &mut OpenDocument<'_>,
+    query: &str,
+    pages: std::ops::Range<usize>,
+) -> Result<Vec<PageMatch>> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = PdfSearchOptions::new();
+    let mut matches = Vec::new();
+    for page_index in pages {
+        let page = document.page(page_index)?;
+        let Ok(text_page) = page.text() else {
+            continue;
+        };
+        let Ok(search) = text_page.search(query, &options) else {
+            continue;
+        };
+        while let Some(segments) = search.find_next() {
+            let mut rects = Vec::new();
+            for segment in segments.iter() {
+                let bounds = segment.bounds();
+                let (Some((left, top)), Some((right, bottom))) = (
+                    to_display_points(page, bounds.left().value, bounds.top().value),
+                    to_display_points(page, bounds.right().value, bounds.bottom().value),
+                ) else {
+                    continue;
+                };
+                let rect = PageRect {
+                    x: left.min(right),
+                    y: top.min(bottom),
+                    width: (right - left).abs(),
+                    height: (bottom - top).abs(),
+                };
+                if rect.width > 0. && rect.height > 0. {
+                    rects.push(rect);
+                }
+            }
+            if !rects.is_empty() {
+                matches.push(PageMatch { page_index, rects });
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// Reads the document's outline (bookmarks) depth-first in reading order.
+fn document_outline(document: &mut OpenDocument<'_>) -> Result<Vec<OutlineEntry>> {
+    let mut found = Vec::new();
+    // Bookmarks borrow the document, so their targets are resolved afterwards.
+    {
+        let Some(root) = document.document.bookmarks().root() else {
+            return Ok(Vec::new());
+        };
+        let mut visited = HashSet::new();
+        let mut pending = vec![(root, 0)];
+        while let Some((bookmark, level)) = pending.pop() {
+            // Outline trees may be malformed and cyclic, so never visit twice.
+            if !visited.insert(bookmark.clone()) {
+                continue;
+            }
+            // Popped last, so the walk is depth-first: children before siblings.
+            if let Some(sibling) = bookmark.next_sibling() {
+                pending.push((sibling, level));
+            }
+            if let Some(child) = bookmark.first_child() {
+                pending.push((child, level + 1));
+            }
+            let Some(title) = bookmark.title().filter(|title| !title.trim().is_empty()) else {
+                continue;
+            };
+            let action = bookmark.action();
+            let destination = bookmark
+                .destination()
+                .or(action_destination(action.as_ref()));
+            let Some(target) = target_coordinates(destination, action.as_ref()) else {
+                continue;
+            };
+            found.push((title, level, target));
+        }
+    }
+
+    let mut entries = Vec::with_capacity(found.len());
+    for (title, level, target) in found {
+        if let Some(target) = resolve_target(document, target) {
+            entries.push(OutlineEntry {
+                title,
+                level,
+                target,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Reads a page's characters with their rectangles, in display points.
+fn page_chars(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<PageChar>> {
+    let mut chars = Vec::new();
+    let page = document.page(page_index)?;
+    let Ok(text_page) = page.text() else {
+        return Ok(chars);
+    };
+    for ch in text_page.chars().iter() {
+        let Some(character) = ch.unicode_char() else {
+            continue;
+        };
+        let rect = ch
+            .loose_bounds()
+            .or_else(|_| ch.tight_bounds())
+            .ok()
+            .and_then(|bounds| {
+                let (Some((left, top)), Some((right, bottom))) = (
+                    to_display_points(page, bounds.left().value, bounds.top().value),
+                    to_display_points(page, bounds.right().value, bounds.bottom().value),
+                ) else {
+                    return None;
+                };
+                Some(PageRect {
+                    x: left.min(right),
+                    y: top.min(bottom),
+                    width: (right - left).abs(),
+                    height: (bottom - top).abs(),
+                })
+            });
+        chars.push(PageChar {
+            character,
+            x: rect.map_or(0., |rect| rect.x),
+            y: rect.map_or(0., |rect| rect.y),
+            width: rect.map_or(0., |rect| rect.width),
+            height: rect.map_or(0., |rect| rect.height),
+        });
+    }
+    Ok(chars)
+}
+
+/// Renders small images of `pages`, `width` device pixels wide.
+fn page_thumbnails(
+    document: &mut OpenDocument<'_>,
+    pages: std::ops::Range<usize>,
+    width: u32,
+) -> Result<Vec<PageThumbnail>> {
+    let mut thumbnails = Vec::new();
+    for page_index in pages {
+        let page = document.page(page_index)?;
+        let config = PdfRenderConfig::new()
+            .set_target_width(width as i32)
+            .set_format(PdfBitmapFormat::BGRA)
+            .set_reverse_byte_order(false)
+            .set_clear_color(PdfColor::WHITE)
+            .render_annotations(true);
+        let bitmap = page.render_with_config(&config).with_context(|| {
+            format!(
+                "Pdfium failed to render page {} as a thumbnail",
+                page_index + 1
+            )
+        })?;
+        let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
+        let bgra = bitmap.as_raw_bytes();
+        anyhow::ensure!(
+            !bgra.is_empty() && width > 0 && height > 0,
+            "page {} rendered to an empty thumbnail",
+            page_index + 1
+        );
+        thumbnails.push(PageThumbnail {
+            page_index,
+            width,
+            height,
+            bgra,
+        });
+    }
+    Ok(thumbnails)
+}
+
+/// Reads the annotations of every page, in reading order.
+fn document_annotations(document: &mut OpenDocument<'_>) -> Result<Vec<AnnotationEntry>> {
+    let page_count = document.document.pages().len() as usize;
+    let mut found = Vec::new();
+    for page_index in 0..page_count {
+        let page = document.page(page_index)?;
+        for annotation in page.annotations().iter() {
+            let kind = match annotation.annotation_type() {
+                PdfPageAnnotationType::Text => AnnotationKind::Note,
+                PdfPageAnnotationType::FreeText => AnnotationKind::FreeText,
+                PdfPageAnnotationType::Highlight => AnnotationKind::Highlight,
+                PdfPageAnnotationType::Underline => AnnotationKind::Underline,
+                PdfPageAnnotationType::Squiggly => AnnotationKind::Squiggly,
+                PdfPageAnnotationType::Strikeout => AnnotationKind::StrikeOut,
+                PdfPageAnnotationType::Square => AnnotationKind::Square,
+                PdfPageAnnotationType::Circle => AnnotationKind::Circle,
+                PdfPageAnnotationType::Stamp => AnnotationKind::Stamp,
+                PdfPageAnnotationType::Ink => AnnotationKind::Ink,
+                // Links are clickable on the page; widgets, popups and the rest
+                // are plumbing rather than content to list.
+                PdfPageAnnotationType::Link
+                | PdfPageAnnotationType::Popup
+                | PdfPageAnnotationType::Widget
+                | PdfPageAnnotationType::XfaWidget
+                | PdfPageAnnotationType::Unknown => continue,
+                _ => AnnotationKind::Other,
+            };
+            let bounds = annotation.bounds().ok();
+            found.push((
+                page_index,
+                kind,
+                annotation.contents().unwrap_or_default(),
+                bounds,
+            ));
+        }
+    }
+
+    // Rectangles are converted once the pages are no longer borrowed.
+    let mut entries = Vec::with_capacity(found.len());
+    for (page_index, kind, contents, bounds) in found {
+        let rect = bounds.and_then(|bounds| {
+            let page = document.page(page_index).ok()?;
+            let (Some((left, top)), Some((right, bottom))) = (
+                to_display_points(page, bounds.left().value, bounds.top().value),
+                to_display_points(page, bounds.right().value, bounds.bottom().value),
+            ) else {
+                return None;
+            };
+            Some(PageRect {
+                x: left.min(right),
+                y: top.min(bottom),
+                width: (right - left).abs(),
+                height: (bottom - top).abs(),
+            })
+        });
+        entries.push(AnnotationEntry {
+            page_index,
+            kind,
+            contents,
+            rect,
+        });
+    }
+    Ok(entries)
 }
