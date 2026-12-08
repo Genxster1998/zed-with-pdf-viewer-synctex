@@ -307,6 +307,11 @@ impl PdfItem {
         }
     }
 
+    /// Re-reads the file from disk, for builds that happen outside the project.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.schedule_reload(cx);
+    }
+
     fn refresh_file(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
         let worktree_ref = worktree.read(cx);
         let entry = self
