@@ -879,8 +879,12 @@ SyncTeX result end
         .unwrap();
         assert!(output.status.success());
         let pdf = root.join("main.pdf");
+        let candidates = candidate_pdfs(&section, Vec::new(), &LocalFiles { root: &root });
         assert_eq!(
-            candidate_pdfs(&section, Vec::new(), &LocalFiles { root: &root }),
+            candidates
+                .into_iter()
+                .map(|(pdf, _)| pdf)
+                .collect::<Vec<_>>(),
             vec![pdf.clone()]
         );
 
@@ -935,7 +939,7 @@ SyncTeX result end
         );
         let mut names: Vec<_> = candidates
             .iter()
-            .map(|pdf| pdf.strip_prefix(&root).unwrap().to_owned())
+            .map(|(pdf, _)| pdf.strip_prefix(&root).unwrap().to_owned())
             .collect();
         names.sort();
         assert_eq!(
