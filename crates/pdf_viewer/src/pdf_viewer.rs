@@ -16,7 +16,7 @@ use gpui::{App, KeyBinding};
 pub use layout::ZoomMode;
 pub use pdf_item::{PdfItem, PdfItemEvent};
 pub use pdf_view::*;
-pub use synctex::ShowInPdf;
+pub use synctex::{ShowInPdf, forward_search};
 pub use toolbar::PdfViewToolbarControls;
 
 /// Key context of the pages and their toolbar, which most of the viewer's keys belong to.
@@ -30,8 +30,9 @@ const TEX_EDITOR_CONTEXT: &str = "Editor && extension == tex";
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
     workspace::register_serializable_item::<PdfView>(cx);
-    cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+    cx.observe_new(|workspace: &mut workspace::Workspace, _, cx| {
         workspace.register_action(synctex::show_in_pdf);
+        synctex::register_follow_cursor(workspace, cx);
     })
     .detach();
     bind_keys(cx);

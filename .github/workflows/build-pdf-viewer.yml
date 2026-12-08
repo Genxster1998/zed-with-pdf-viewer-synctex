@@ -43,7 +43,7 @@ jobs:
           cache-on-failure: true
 
       - name: Test the PDF viewer
-        run: cargo test --package pdf_viewer --package kkpdf-zed
+        run: cargo test --package pdf_viewer --package kkpdf-zed --package cli
 
       - name: Clippy
         run: cargo clippy --package pdf_viewer --package kkpdf-zed --all-targets -- --deny warnings
@@ -52,12 +52,13 @@ jobs:
         run: cargo fmt --package pdf_viewer --package kkpdf-zed -- --check
 
       - name: Build Zed
-        run: cargo build --release --package zed --bin zed
+        run: cargo build --release --package zed --bin zed --package cli --bin cli
 
       - name: Bundle with Pdfium
         run: |
           mkdir -p dist/lib
           cp target/release/zed dist/zed
+          cp target/release/cli dist/zed-cli
           cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.so" dist/lib/
           cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" dist/lib/ 2>/dev/null || true
           tar --create --gzip --file zed-pdf-viewer-linux-x86_64.tar.gz --directory dist .
@@ -77,6 +78,8 @@ jobs:
       # need it, and dropping it shrinks the binary and speeds up linking.
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_PROFILE_RELEASE_STRIP: symbols
+      ZED_RELEASE_CHANNEL: dev
+      ZED_REMOTE_SERVER_RELEASE_CHANNEL: stable
     steps:
       - uses: actions/checkout@v4
 
@@ -88,10 +91,10 @@ jobs:
           cache-on-failure: true
 
       - name: Test the PDF viewer
-        run: cargo test --package pdf_viewer --package kkpdf-zed
+        run: cargo test --package pdf_viewer --package kkpdf-zed --package cli
 
       - name: Build Zed
-        run: cargo build --release --package zed --bin zed
+        run: cargo build --release --package zed --bin zed --package cli --bin cli
 
       - name: Package as "Zed Dev.app" with Pdfium
         run: |
@@ -99,6 +102,7 @@ jobs:
           app="Zed Dev.app"
           mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Frameworks" "${app}/Contents/Resources"
           cp target/release/zed "${app}/Contents/MacOS/zed"
+          cp target/release/cli "${app}/Contents/MacOS/cli"
           cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.dylib" "${app}/Contents/Frameworks/"
           cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" "${app}/Contents/Frameworks/" 2>/dev/null || true
           iconset="$(mktemp -d)/AppIcon.iconset"

@@ -500,6 +500,44 @@ async fn reopens_a_pdf_in_a_remote_project_from_its_saved_path(
 }
 
 #[gpui::test]
+async fn synctex_waits_for_the_matching_pdf_when_the_watcher_is_delayed(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_view(2, cx).await else {
+        return;
+    };
+    let fs = cx.read(|cx| view.read(cx).project.read(cx).fs().as_fake());
+    fs.pause_events();
+
+    let path = Path::new("/root/doc.pdf");
+    fs.insert_file(path, multi_page_pdf(6)).await;
+    let version = LocalPdfVersion::read(fs.as_ref(), path)
+        .await
+        .expect("read the replacement PDF metadata")
+        .expect("the replacement PDF exists");
+    let pdf_box = PdfBox {
+        page_index: 5,
+        x: 72.,
+        y: 300.,
+        width: 200.,
+        height: 10.,
+    };
+
+    let reveal = view.update(cx, |view, cx| {
+        assert_eq!(view.page_count(cx), 2);
+        view.reveal_synctex_boxes(vec![pdf_box], Some(version), cx)
+    });
+    cx.read(|cx| assert!(view.read(cx).highlight.is_empty()));
+    reveal
+        .await
+        .expect("forward search should await the reload");
+    cx.read(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.page_count(cx), 6);
+        assert_eq!(view.highlight, vec![pdf_box]);
+    });
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
 async fn revealing_a_synctex_box_scrolls_to_it_and_highlights_it(cx: &mut TestAppContext) {
     let Some((view, cx)) = open_pdf_view(8, cx).await else {
         return;
@@ -1052,8 +1090,8 @@ async fn sidebar_lists_annotations(cx: &mut TestAppContext) {
     view.update_in(cx, |view, window, cx| {
         view.toggle_sidebar_action(&ToggleSidebar, window, cx);
     });
-    view.update(cx, |view, cx| {
-        view.show_sidebar_tab(SidebarTab::Annotations, cx)
+    view.update_in(cx, |view, window, cx| {
+        view.show_sidebar_tab(SidebarTab::Annotations, window, cx)
     });
     let mut loaded = false;
     for _ in 0..200 {
@@ -1102,40 +1140,74 @@ async fn sidebar_lists_annotations(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn thumbnails_render_in_chunks(cx: &mut TestAppContext) {
-    let Some((view, cx)) = open_pdf_view(3, cx).await else {
+async fn thumbnails_follow_the_visible_sidebar_rows(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_view(120, cx).await else {
         return;
     };
     cx.simulate_resize(size(px(900.), px(700.)));
     draw_until_rendered(&view, cx);
 
     view.update_in(cx, |view, window, cx| {
-        view.toggle_sidebar_action(&ToggleSidebar, window, cx);
+        view.show_sidebar_tab(SidebarTab::Thumbnails, window, cx);
     });
-    view.update(cx, |view, cx| {
-        view.show_sidebar_tab(SidebarTab::Thumbnails, cx)
+    wait_for_thumbnail(&view, 0, cx).await;
+    cx.read(|cx| {
+        let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
+        assert!(state.visible.contains(&0));
+        assert!(!state.images.contains_key(&90));
     });
-    let mut rendered = 0;
-    for _ in 0..200 {
+
+    cx.read(|cx| {
+        let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
+        state.list.scroll_to(gpui::ListOffset {
+            item_ix: 90,
+            offset_in_item: px(0.),
+        });
+    });
+    wait_for_thumbnail(&view, 90, cx).await;
+    cx.read(|cx| {
+        let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
+        assert!(state.visible.contains(&90));
+        assert!(!state.images.contains_key(&0));
+        assert!(
+            state
+                .images
+                .keys()
+                .all(|index| state.wanted_pages().contains(index))
+        );
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.show_sidebar_tab(SidebarTab::Outline, window, cx);
+    });
+    cx.read(|cx| {
+        let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
+        assert!(state.images.is_empty());
+        assert!(state.wanted_pages().is_empty());
+    });
+}
+
+async fn wait_for_thumbnail(view: &Entity<PdfView>, page: usize, cx: &mut VisualTestContext) {
+    let worker = kkpdf_zed::PdfWorker::global().expect("Pdfium worker");
+    let document = cx.read(|cx| view.read(cx).pdf_item.read(cx).document().id);
+    for _ in 0..20 {
         draw(cx);
-        rendered = cx.read(|cx| {
+        if cx.read(|cx| {
             view.read(cx)
                 .thumbnails
                 .as_ref()
-                .map(|state| state.thumbnails.iter().flatten().count())
-                .unwrap_or(0)
-        });
-        if rendered == 3 {
-            break;
+                .is_some_and(|state| state.images.get(&page).is_some_and(Option::is_some))
+        }) {
+            return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+
+        // A control job waits behind any thumbnail request already in the worker's queue.
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        worker.links(document, 0, move |result| drop(sender.send(result)));
+        receiver
+            .await
+            .expect("worker reply")
+            .expect("PDF page links");
     }
-    assert_eq!(rendered, 3, "the thumbnails never finished rendering");
-    cx.read(|cx| {
-        let view = view.read(cx);
-        let state = view.thumbnails.as_ref().unwrap();
-        for thumbnail in state.thumbnails.iter().flatten() {
-            assert!(thumbnail.width > 0 && thumbnail.height > 0);
-        }
-    });
+    panic!("thumbnail for page {page} was never rendered");
 }

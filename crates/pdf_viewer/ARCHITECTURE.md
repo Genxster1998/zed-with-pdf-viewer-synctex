@@ -29,7 +29,9 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `Cargo.toml` | Workspace members `crates/kkpdf_zed` and `crates/pdf_viewer`; workspace dependencies `kkpdf-zed` and `pdf_viewer`. |
 | `Cargo.lock` | Regenerated; kept in its own commit (see MAINTAINING.md). |
 | `crates/zed/Cargo.toml` | Dependency on `pdf_viewer`; `pdf_viewer/test-support` in the `visual-tests` feature. |
-| `crates/zed/src/main.rs` | `pdf_viewer::init(cx)` right after `image_viewer::init(cx)`. |
+| `crates/zed/src/main.rs` | Registers the PDF viewer, matches a SyncTeX CLI startup request to a restored workspace, and enables the Linux CLI listener on the dev channel. |
+| `crates/zed/src/zed/open_listener.rs` | Routes the CLI's `ForwardSearch` request to the PDF viewer in a matching local workspace and uses the fork's Linux CLI socket. |
+| `crates/cli/src/{cli,main}.rs` | Adds the SyncTeX IPC request, parses `--forward-search FILE:LINE [--pdf PDF]`, and addresses the fork's Linux CLI socket. |
 | `crates/zed/src/zed.rs` | Adds `PdfViewToolbarControls` to every pane toolbar, right after the image viewer's toolbar. |
 | `crates/zed/src/visual_test_runner.rs` | `pdf_viewer::init`, writes `sample.pdf` into the test project, and `run_pdf_viewer_visual_tests`, selected with `VISUAL_TEST_ONLY=pdf_viewer`. |
 | `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block and binding search and outline actions, followed by a `"context": "PdfSearchBar"` block binding Enter, Shift-Enter and Escape, and an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
@@ -202,6 +204,8 @@ Both directions use the PDF-point coordinates of `PageAnchor`, which are also Sy
 - Source to PDF: `pdf_viewer::ShowInPdf` is registered on every workspace, so it works from a focused editor, and is bound to Cmd-Alt-J (Ctrl-Alt-J) in LaTeX files.
   It takes the cursor line of the active editor and tries, in order, PDFs open in a pane, the PDF named after the source file, and PDFs with SyncTeX data in the source's directory and its parents up to the worktree root (newest first), so section files included from a main document work.
   The first PDF with a match is brought to the front of its pane, or opened beside the editor, without taking focus; `PdfView::reveal_boxes` scrolls the first box a third of the way down unless it is already visible and highlights the boxes for two seconds.
+- `pdf_viewer::ToggleFollowCursor` subscribes to cursor changes in the workspace's active LaTeX editor. It debounces changes to the source line and reveals matching boxes in visible PDF tabs.
+- The CLI's `--forward-search` uses the same lookup as `ShowInPdf`. An explicit `--pdf` uses the build output supplied by texlab.
 - PDF to source: Cmd-click (Ctrl-click on Linux and Windows) on a page runs `synctex edit` for that point and opens the line in a pane that already shows the file, or else in a pane other than the PDF's.
   `PdfView` keeps a weak handle to its workspace from `Item::added_to_workspace` for this.
 

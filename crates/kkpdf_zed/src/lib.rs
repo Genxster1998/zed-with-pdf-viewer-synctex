@@ -33,7 +33,7 @@ pub use ui::{PdfToolbarAction, PdfToolbarState};
 pub use view::{MAX_ZOOM, MIN_ZOOM, PAGE_SPACING_PX, PdfView, ZOOM_STEP};
 pub use watcher::{PdfReloadDebouncer, ViewerStateSnapshot};
 pub use worker::{
-    AnnotationEntry, AnnotationKind, DocumentId, DocumentInfo, LinkTarget, OutlineEntry, PageChar,
-    PageLink, PageMatch, PageRect, PageThumbnail, PdfWorker, RenderTicket, RenderedTile,
-    TileRequest,
+    AnnotationEntry, AnnotationKind, DocumentHandle, DocumentId, DocumentInfo, LinkTarget,
+    OutlineEntry, PageChar, PageLink, PageMatch, PageRect, PageThumbnail, PdfWorker, RenderTicket,
+    RenderedTile, TileRequest,
 };

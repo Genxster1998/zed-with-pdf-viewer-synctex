@@ -14,6 +14,7 @@ The PDF viewer itself, and everything else described below, comes from that fork
 - **PDF to LaTeX:** Cmd-click (Ctrl-click on Linux and Windows) a line in a PDF tab, and Zed opens the LaTeX file at that line, in a pane other than the PDF's.
 - **LaTeX to PDF:** press Cmd + Alt + J (Ctrl + Alt + J on Linux and Windows) in a LaTeX file, or run `pdf viewer: show in pdf` from the command palette.
   The PDF tab scrolls to the line under the cursor and highlights it for two seconds, without taking keyboard focus; if the PDF isn't open yet, it opens beside the editor.
+- **Follow the cursor:** open the PDF beside a LaTeX editor and run `pdf viewer: toggle follow cursor`. With the editor active, the visible PDF follows source line changes after a short pause. The toggle is off by default and applies to the current workspace session.
 - Documents split into several files with `\input` or `\include` work: the PDF is looked up among the PDFs open in Zed, the PDF named after the file, and the PDFs with SyncTeX data in the file's folder and its parent folders up to the project root.
 - Remote projects over SSH, WSL and containers work too: `synctex` then runs on the remote machine, through your login shell there, so a TeX distribution installed in your home directory is found.
 
@@ -37,6 +38,31 @@ To use another key, bind `pdf_viewer::ShowInPdf` in your keymap (`zed: open keym
   }
 ]
 ```
+
+### Forward search from texlab
+
+The fork's CLI accepts `zed --forward-search "chapter.tex:42"`. Pass `--pdf "build/book.pdf"` to select a specific output file. Paths refer to files on the machine running the CLI, and line numbers start at 1.
+
+Merge this into your Zed settings to use the built-in viewer for texlab forward search.
+
+```json
+{
+  "lsp": {
+    "texlab": {
+      "settings": {
+        "texlab": {
+          "forwardSearch": {
+            "executable": "/absolute/path/to/the/fork/cli",
+            "args": ["--forward-search", "%f:%l", "--pdf", "%p"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Use the fork's `zed` CLI if it is on your PATH. The CI artifacts include `zed-cli` beside the Linux app binary and `Zed Dev.app/Contents/MacOS/cli` on macOS. The LaTeX extension honors explicit forward-search settings. To have texlab build on save and jump after each successful build, set both `build.onSave` and `build.forwardSearchAfter` to `true` in the same `texlab` object. [LaTeX extension preview settings](https://github.com/rzukic/zed-latex/wiki/Preview) · [texlab configuration](https://github.com/latex-lsp/texlab/wiki/Configuration)
 
 ## Features of the PDF viewer
 

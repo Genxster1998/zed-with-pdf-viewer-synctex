@@ -1,11 +1,16 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
+use fs::{Fs, MTime};
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity,
 };
-use kkpdf_zed::{DocumentInfo, PdfWorker};
+use kkpdf_zed::{DocumentHandle, DocumentInfo, PdfWorker};
 use language::{DiskState, File as _};
 use project::{Project, ProjectEntryId, ProjectPath};
 use util::{ResultExt as _, rel_path::RelPath};
@@ -31,13 +36,36 @@ pub enum PdfItemEvent {
     FileHandleChanged,
     /// The document was re-parsed from disk; page geometry may have changed.
     Reloaded,
+    ReloadFailed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalPdfVersion {
+    inode: u64,
+    mtime: MTime,
+    length: u64,
+}
+
+impl LocalPdfVersion {
+    pub(crate) async fn read(fs: &dyn Fs, path: &Path) -> Result<Option<Self>> {
+        Ok(fs
+            .metadata(path)
+            .await?
+            .filter(|metadata| !metadata.is_dir && !metadata.is_fifo)
+            .map(|metadata| Self {
+                inode: metadata.inode,
+                mtime: metadata.mtime,
+                length: metadata.len,
+            }))
+    }
 }
 
 /// A PDF file opened in the project, parsed and kept open by the Pdfium worker.
 pub struct PdfItem {
     project: WeakEntity<Project>,
     file: Arc<File>,
-    document: Arc<DocumentInfo>,
+    document: DocumentHandle,
+    loaded_local_version: Option<LocalPdfVersion>,
     /// Increments every time the document is reloaded from disk.
     generation: u64,
     reload_task: Option<Task<()>>,
@@ -65,11 +93,12 @@ pub fn is_pdf_file(project: &Entity<Project>, path: &ProjectPath, cx: &App) -> b
 }
 
 /// Parses `bytes` in the Pdfium worker.
-pub async fn open_document(bytes: Vec<u8>) -> Result<DocumentInfo> {
+async fn open_document(bytes: Vec<u8>) -> Result<DocumentHandle> {
     let worker = PdfWorker::global()?;
     let (tx, rx) = oneshot::channel();
-    worker.open(bytes, move |result| {
-        tx.send(result).ok();
+    worker.open_owned(bytes, move |result| {
+        // A cancelled load can leave the worker with an open document that nobody received.
+        drop(tx.send(result));
     });
     rx.await.context("the Pdfium worker stopped")?
 }
@@ -102,11 +131,27 @@ async fn read_file(
     worktree: Entity<Worktree>,
     path: Arc<RelPath>,
     cx: &mut AsyncApp,
-) -> Result<LoadedBinaryFile> {
-    if worktree.read_with(cx, |worktree, _| worktree.is_local()) {
-        return worktree
+) -> Result<(LoadedBinaryFile, Option<LocalPdfVersion>)> {
+    let local_file = worktree.read_with(cx, |worktree, _| {
+        Some((
+            worktree.as_local()?.fs().clone(),
+            worktree.absolutize(&path),
+        ))
+    });
+    if let Some((fs, absolute_path)) = local_file {
+        let version = LocalPdfVersion::read(fs.as_ref(), &absolute_path)
+            .await?
+            .context("the PDF is missing")?;
+        let loaded = worktree
             .update(cx, |worktree, cx| worktree.load_binary_file(&path, cx))
-            .await;
+            .await?;
+        // A new build can replace the file while it is being read.
+        ensure!(
+            LocalPdfVersion::read(fs.as_ref(), &absolute_path).await? == Some(version)
+                && loaded.content.len() as u64 == version.length,
+            "the PDF changed while it was being read"
+        );
+        return Ok((loaded, Some(version)));
     }
 
     let entry = worktree
@@ -119,7 +164,7 @@ async fn read_file(
         DiskState::New,
     ));
     let content = download_remote_file(project, &worktree, path, cx).await?;
-    Ok(LoadedBinaryFile { file, content })
+    Ok((LoadedBinaryFile { file, content }, None))
 }
 
 fn remote_file_size(worktree: &Entity<Worktree>, path: &RelPath, cx: &AsyncApp) -> Result<u64> {
@@ -217,8 +262,9 @@ impl PdfItem {
                 project.worktree_for_id(path.worktree_id, cx)
             })
             .context("worktree not found")?;
-        let loaded = read_file(project.downgrade(), worktree.clone(), path.path, cx).await?;
-        let document = Arc::new(open_document(loaded.content).await?);
+        let (loaded, loaded_local_version) =
+            read_file(project.downgrade(), worktree.clone(), path.path, cx).await?;
+        let document = open_document(loaded.content).await?;
 
         Ok(cx.new(|cx| {
             let subscription = cx.subscribe(&worktree, Self::on_worktree_event);
@@ -226,6 +272,7 @@ impl PdfItem {
                 project: project.downgrade(),
                 file: loaded.file,
                 document,
+                loaded_local_version,
                 generation: 0,
                 reload_task: None,
                 latest_read: None,
@@ -235,7 +282,7 @@ impl PdfItem {
     }
 
     pub fn document(&self) -> &Arc<DocumentInfo> {
-        &self.document
+        self.document.info()
     }
 
     pub fn generation(&self) -> u64 {
@@ -307,6 +354,48 @@ impl PdfItem {
         }
     }
 
+    pub(crate) fn shows_local_version(&self, version: LocalPdfVersion) -> bool {
+        self.loaded_local_version == Some(version)
+    }
+
+    pub(crate) fn wait_for_local_version(
+        &mut self,
+        version: LocalPdfVersion,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.shows_local_version(version) {
+            return Task::ready(Ok(()));
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        let mut sender = Some(sender);
+        let subscription = cx.subscribe_self(move |item, event, _| {
+            let result = match event {
+                PdfItemEvent::Reloaded if item.shows_local_version(version) => Ok(()),
+                PdfItemEvent::Reloaded => Err(anyhow::anyhow!(
+                    "the PDF changed during forward search. Run forward search again."
+                )),
+                PdfItemEvent::ReloadFailed(error) => Err(anyhow::anyhow!("{error}")),
+                PdfItemEvent::FileHandleChanged => return,
+            };
+            if let Some(sender) = sender.take() {
+                drop(sender.send(result));
+            }
+        });
+        if self.reload_task.is_none() {
+            // texlab can request the jump before the worktree watcher sees the build.
+            self.schedule_reload(cx);
+        }
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
+        cx.spawn(async move |_, _| {
+            let _subscription = subscription;
+            futures::select_biased! {
+                result = receiver.fuse() => result.context("the PDF was closed while it was reloading")?,
+                () = timeout.fuse() => bail!("timed out waiting for the PDF to reload"),
+            }
+        })
+    }
+
     /// Re-reads the file from disk, for builds that happen outside the project.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.schedule_reload(cx);
@@ -376,34 +465,32 @@ impl PdfItem {
 
             // A partially written file fails to parse; keep showing the previous
             // version, the next filesystem event will retry.
-            let Some(document) = async {
-                let loaded = bytes.await.context("the read was cancelled")??;
-                open_document(loaded.content).await
+            let loaded = async {
+                let (loaded, version) = bytes.await.context("the read was cancelled")??;
+                let document = open_document(loaded.content).await?;
+                anyhow::Ok((document, version))
             }
             .await
-            .with_context(|| format!("reloading {}", path.as_unix_str()))
-            .log_err() else {
-                return;
-            };
+            .with_context(|| format!("reloading {}", path.as_unix_str()));
             this.update(cx, |this, cx| {
-                let previous = std::mem::replace(&mut this.document, Arc::new(document));
-                this.generation += 1;
-                if let Ok(worker) = PdfWorker::global() {
-                    worker.close(previous.id);
+                this.reload_task = None;
+                match loaded {
+                    Ok((document, version)) => {
+                        this.document = document;
+                        this.loaded_local_version = version;
+                        this.generation += 1;
+                        cx.emit(PdfItemEvent::Reloaded);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        log::error!("{message}");
+                        cx.emit(PdfItemEvent::ReloadFailed(message));
+                    }
                 }
-                cx.emit(PdfItemEvent::Reloaded);
-                cx.notify();
             })
-            .ok();
+            .log_err();
         }));
-    }
-}
-
-impl Drop for PdfItem {
-    fn drop(&mut self) {
-        if let Ok(worker) = PdfWorker::global() {
-            worker.close(self.document.id);
-        }
     }
 }
 

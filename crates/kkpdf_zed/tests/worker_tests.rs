@@ -9,6 +9,10 @@ use kkpdf_zed::{DocumentInfo, PdfWorker, RenderedTile, TileRequest};
 /// Builds a one-page 200x100 pt PDF with a black bar along the top, a red square,
 /// and a small embedded light-gray raster image.
 fn fixture_pdf() -> Vec<u8> {
+    fixture_pdf_with_page_size(200, 100)
+}
+
+fn fixture_pdf_with_page_size(width: u32, height: u32) -> Vec<u8> {
     let content = b"0 0 0 rg 0 90 200 10 re f\n\
                     1 0 0 rg 20 20 40 40 re f\n\
                     q 40 0 0 40 120 20 cm /Im1 Do Q\n";
@@ -16,9 +20,11 @@ fn fixture_pdf() -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
-           /Resources << /XObject << /Im1 5 0 R >> >> >>"
-            .to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R \
+             /Resources << /XObject << /Im1 5 0 R >> >> >>"
+        )
+        .into_bytes(),
     ];
     let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
     stream.extend_from_slice(content);
@@ -135,6 +141,34 @@ fn renders_page_content_at_the_right_place() {
 }
 
 #[test]
+fn thumb_bitmaps_fit_the_render_bounds() -> anyhow::Result<()> {
+    let Some(worker) = worker() else {
+        return Ok(());
+    };
+    for (height, expected_size) in [(100, (128, 64)), (12_800, (4, 256))] {
+        let info = open(worker, fixture_pdf_with_page_size(200, height))?;
+        let (sender, receiver) = mpsc::channel();
+        worker.thumbnails(info.id, 0..1, 128, move |result| {
+            if let Err(error) = sender.send(result) {
+                eprintln!("failed to report the rendered thumbnail: {error}");
+            }
+        });
+        let thumbnails = receiver.recv_timeout(Duration::from_secs(10));
+        worker.close(info.id);
+        let thumbnails = thumbnails??;
+        let [thumbnail] = thumbnails.as_slice() else {
+            anyhow::bail!("expected one thumbnail");
+        };
+        assert_eq!((thumbnail.width, thumbnail.height), expected_size);
+        assert_eq!(
+            thumbnail.bgra.len(),
+            (thumbnail.width * thumbnail.height * 4) as usize
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn tiles_match_the_full_page_render() {
     let Some(worker) = worker() else { return };
     let info = open(worker, fixture_pdf()).unwrap();
@@ -161,6 +195,51 @@ fn tiles_match_the_full_page_render() {
         }
     }
     worker.close(info.id);
+}
+
+#[test]
+fn cancelled_open_releases_the_document() -> anyhow::Result<()> {
+    let Some(worker) = worker() else {
+        return Ok(());
+    };
+    for cancel_after_reply in [false, true] {
+        let (document_sender, document_receiver) = mpsc::channel();
+        let document_receiver = if cancel_after_reply {
+            Some(document_receiver)
+        } else {
+            drop(document_receiver);
+            None
+        };
+        let (opened_sender, opened_receiver) = mpsc::channel();
+        worker.open_owned(fixture_pdf(), move |result| {
+            let opened = result
+                .as_ref()
+                .map(|document| document.info().id)
+                .map_err(|error| anyhow::anyhow!("{error:#}"));
+            drop(document_sender.send(result));
+            drop(document_sender);
+            if let Err(error) = opened_sender.send(opened) {
+                eprintln!("failed to report the opened PDF: {error}");
+            }
+        });
+        let document = opened_receiver.recv_timeout(Duration::from_secs(10))??;
+        let read_text = || -> anyhow::Result<_> {
+            let (reply_sender, reply_receiver) = mpsc::channel();
+            worker.text(document, 0, move |result| {
+                if let Err(error) = reply_sender.send(result) {
+                    eprintln!("failed to report the PDF text result: {error}");
+                }
+            });
+            Ok(reply_receiver.recv_timeout(Duration::from_secs(10))?)
+        };
+        if document_receiver.is_some() {
+            read_text()??;
+        }
+        drop(document_receiver);
+
+        assert!(matches!(read_text()?, Err(error) if error.to_string() == "document is not open"));
+    }
+    Ok(())
 }
 
 #[test]
