@@ -7,6 +7,8 @@
 //! - Smart luminosity-threshold dark mode tone mapping preserving saturated colors
 //! - Continuous multi-page scroll, single-page, and two-page spread layouts
 //! - Precision focal-point zoom (10% to 2000%) with mouse and gesture support
+//! - Full-document text search with rectangle highlighting
+//! - Outline (table of contents) reading with depth levels
 //! - Debounced disk change watcher preserving exact scroll percentages and zoom levels
 //! - Native Pdfium C++ engine bindings with robust fallback support
 
@@ -31,6 +33,7 @@ pub use ui::{PdfToolbarAction, PdfToolbarState};
 pub use view::{MAX_ZOOM, MIN_ZOOM, PAGE_SPACING_PX, PdfView, ZOOM_STEP};
 pub use watcher::{PdfReloadDebouncer, ViewerStateSnapshot};
 pub use worker::{
-    DocumentId, DocumentInfo, LinkTarget, PageLink, PdfWorker, RenderTicket, RenderedTile,
+    AnnotationEntry, AnnotationKind, DocumentId, DocumentInfo, LinkTarget, OutlineEntry, PageChar,
+    PageLink, PageMatch, PageRect, PageThumbnail, PdfWorker, RenderTicket, RenderedTile,
     TileRequest,
 };

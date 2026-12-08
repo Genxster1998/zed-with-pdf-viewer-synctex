@@ -32,7 +32,7 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `crates/zed/src/main.rs` | `pdf_viewer::init(cx)` right after `image_viewer::init(cx)`. |
 | `crates/zed/src/zed.rs` | Adds `PdfViewToolbarControls` to every pane toolbar, right after the image viewer's toolbar. |
 | `crates/zed/src/visual_test_runner.rs` | `pdf_viewer::init`, writes `sample.pdf` into the test project, and `run_pdf_viewer_visual_tests`, selected with `VISUAL_TEST_ONLY=pdf_viewer`. |
-| `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block, followed by an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
+| `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block and binding search and outline actions, followed by a `"context": "PdfSearchBar"` block binding Enter, Shift-Enter and Escape, and an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
 | `crates/remote/src/transport.rs` | `remote_server_release`: with `ZED_REMOTE_SERVER_RELEASE_CHANNEL` set at build time, install the official server of that channel, named after the upstream version only. See "Remote development" in MAINTAINING.md. |
 | `crates/remote/src/transport/{ssh,wsl,docker}.rs` | Call `remote_server_release` where they picked the release channel and version of the server to install. |
 | `.github/README.md`, `script/pdf-viewer/*`, `.claude/*` | Fork-only files; upstream never has files at these paths. |
@@ -101,7 +101,7 @@ Bundled copies win over system copies so a released app always uses the Pdfium v
 | --- | --- |
 | `pdf_viewer.rs` | `init` registers the project item and serialization; re-exports. |
 | `pdf_item.rs` | `PdfItem`: loading, file watching, reloading, `project::ProjectItem`. |
-| `pdf_view.rs` | `PdfView`: actions, input handling, layout and tile scheduling, painting, `Item`, `ProjectItem`, `SerializableItem`. |
+| `pdf_view.rs` | `PdfView`: actions, input handling, layout and tile scheduling, painting, the search bar and outline sidebar, `Item`, `ProjectItem`, `SerializableItem`. |
 | `layout.rs` | Pure geometry: page positions, zoom modes, page anchors, the tile grid. Unit tested without GPUI windows. |
 | `scroll.rs` | `PdfScrollHandle`, the scroll state shared with Zed's scrollbars. |
 | `toolbar.rs` | `PdfViewToolbarControls`: page number and zoom editors, navigation and zoom buttons. |
@@ -150,13 +150,26 @@ Page origins are snapped to device pixels, and neighboring tiles share edges com
 The page number and zoom percentage turn into small single-line editors when clicked.
 `GoToPage` sets a flag on the view that the toolbar picks up to start editing the page number.
 Buttons dispatch actions through the view's focus handle, so tooltips show the real keybindings.
-Actions live in the `pdf_viewer` namespace; key bindings use the `PdfViewer` key context set on the view's root element.
+Actions live in the `pdf_viewer` namespace; key bindings use the `PdfViewer` key context set on the pages element, so the search bar's editor, which must not be inside that context for keys like Space to reach it, sits beside it under its own `PdfSearchBar` context.
+The toolbar also has a button that toggles the outline sidebar and one that opens the search bar.
 
 ### Persistence
 
-`SerializableItem` stores the file's absolute path on the host (this computer, or the remote host in remote projects) and a small JSON state (`zoom_mode` and the page anchor at the top of the viewport) in the `pdf_viewers` table.
+`SerializableItem` stores the file's absolute path on the host (this computer, or the remote host in remote projects) and a small JSON state (`zoom_mode`, the page anchor at the top of the viewport, and whether the outline sidebar is open) in the `pdf_viewers` table.
 The view emits `PdfViewEvent::StateChanged` 500 ms after the user stops scrolling or zooming, which tells the workspace to serialize.
 Unknown JSON fields are ignored, so older saved states keep loading.
+
+### Search and outline
+
+Search (`Ctrl-F` / `Cmd-F`) opens a bar above the pages with a query editor, a match counter and prev/next buttons; Enter, Shift-Enter and Escape work through the `PdfSearchBar` key context.
+Typing is debounced by 250 ms, then the whole document is searched on the worker in 16-page chunks, so renders keep being served between them and results stream in.
+Pdfium's own search API (`FPDFText_FindStart`) does the matching case-insensitively and returns one rectangle per line a result spans; the worker converts those to the viewer's top-left page points like links.
+Matches paint as translucent rectangles, the current one darker; navigation wraps around, and the first match at or after the page the search started on is selected automatically.
+A reload re-runs the search for the new document version.
+
+The outline sidebar (`Ctrl-Shift-O` / `Cmd-Shift-O`, or the toolbar button) lists the document's bookmarks depth-first with indentation and target page numbers, fetched lazily from the worker and re-fetched after every reload.
+Entries resolve to the same `LinkTarget` links use, so clicking one scrolls there and pushes to the pane's navigation history; the entry nearest the current page is highlighted.
+Whether the sidebar is open persists with the view state.
 
 ## Decisions and alternatives
 
@@ -197,8 +210,8 @@ The search for PDFs then uses the worktree listing (`ProjectFiles`) instead of t
 
 ## Known limitations and ideas
 
-- No text selection, copy, or search inside PDFs yet.
-  The engine already extracts text with bounding boxes (`PdfiumEngine::extract_document_details`), which is the starting point.
-- No outline or thumbnail sidebar.
+- No text selection or copy inside PDFs yet.
+- No thumbnail sidebar; the outline sidebar has no collapse controls and always shows every entry.
+- Search is case-insensitive only; whole-word and case-sensitive toggles are ideas.
 - In remote projects every reload downloads the whole file again.
 - Only macOS builds are published; Linux and Windows builds compile the same code but are untested.

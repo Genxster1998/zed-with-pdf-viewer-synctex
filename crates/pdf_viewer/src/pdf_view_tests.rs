@@ -16,9 +16,11 @@ use settings::SettingsStore;
 use util::rel_path::rel_path;
 
 use super::*;
-use crate::layout::{CONTENT_PADDING, ZoomMode};
+use crate::layout::{CONTENT_PADDING, PageSpread, ZoomMode};
 use crate::pdf_item::PdfItemEvent;
-use crate::test_support::{linked_pdf, multi_page_pdf};
+use crate::test_support::{
+    annotated_pdf, linked_pdf, multi_page_pdf, outlined_pdf, sample_document,
+};
 
 fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -696,5 +698,444 @@ async fn clicking_a_link_scrolls_to_its_target_and_going_back_returns(cx: &mut T
         let anchor = view.read(cx).top_anchor().unwrap();
         assert_eq!(anchor.page_index, before.page_index);
         assert!((anchor.y - before.y).abs() < 1.);
+    });
+}
+
+#[gpui::test]
+async fn searches_text_and_reads_the_outline(cx: &mut TestAppContext) {
+    let Ok(worker) = kkpdf_zed::PdfWorker::global() else {
+        eprintln!("skipping: Pdfium isn't installed");
+        return;
+    };
+    cx.executor().allow_parking();
+
+    // The sample document says "vector" once in each heading and three times
+    // in the body of each of its three pages.
+    let (tx, rx) = futures::channel::oneshot::channel();
+    worker.open(sample_document(), move |result| {
+        tx.send(result).ok();
+    });
+    let document = rx.await.unwrap().unwrap();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    worker.search(
+        document.id,
+        "vector".to_string(),
+        0..document.pages.len(),
+        move |result| {
+            tx.send(result).ok();
+        },
+    );
+    let matches = rx.await.unwrap().unwrap();
+    assert_eq!(matches.len(), 12);
+    for (page_index, page_matches) in matches.chunks(4).enumerate() {
+        assert!(
+            page_matches
+                .iter()
+                .all(|search_match| search_match.page_index == page_index)
+        );
+        // One rectangle per line the match covers, in reading order.
+        assert!(
+            page_matches
+                .iter()
+                .all(|search_match| search_match.rects.len() == 1)
+        );
+        assert!(page_matches.iter().all(|search_match| {
+            let rect = search_match.rects[0];
+            rect.width > 0. && rect.height > 0.
+        }));
+        for pair in page_matches.windows(2) {
+            assert!(
+                pair[0].rects[0].y <= pair[1].rects[0].y + 0.1,
+                "matches out of order"
+            );
+        }
+        // The heading is the first match on the page, drawn near its top.
+        let heading = page_matches[0].rects[0];
+        assert!(heading.y < 100., "heading at {heading:?}");
+    }
+    worker.close(document.id);
+
+    // The outline of the generated document: two chapters, one nested section.
+    let (tx, rx) = futures::channel::oneshot::channel();
+    worker.open(outlined_pdf(), move |result| {
+        tx.send(result).ok();
+    });
+    let document = rx.await.unwrap().unwrap();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    worker.outline(document.id, move |result| {
+        tx.send(result).ok();
+    });
+    let entries = rx.await.unwrap().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].title, "Chapter One");
+    assert_eq!(entries[0].level, 0);
+    assert_eq!(
+        entries[0].target,
+        kkpdf_zed::LinkTarget::Page {
+            page_index: 0,
+            x: Some(72.),
+            y: Some(72.),
+        }
+    );
+    assert_eq!(entries[1].title, "Chapter Two");
+    assert_eq!(entries[1].level, 0);
+    assert_eq!(entries[2].title, "Section 2.1");
+    assert_eq!(entries[2].level, 1);
+    assert_eq!(
+        entries[2].target,
+        kkpdf_zed::LinkTarget::Page {
+            page_index: 1,
+            x: None,
+            y: Some(392.),
+        }
+    );
+    worker.close(document.id);
+}
+
+#[gpui::test]
+async fn search_finds_and_steps_through_matches(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_bytes(sample_document(), cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(900.), px(700.)));
+    draw_until_rendered(&view, cx);
+
+    // Opening the search bar and typing a query searches after the debounce.
+    view.update_in(cx, |view, window, cx| {
+        view.open_search(window, cx);
+        let editor = view
+            .search
+            .as_ref()
+            .expect("search bar is open")
+            .query_editor
+            .clone();
+        editor.update(cx, |editor, cx| editor.set_text("vector", window, cx));
+    });
+    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    let mut searched = false;
+    for _ in 0..200 {
+        draw(cx);
+        searched = cx.read(|cx| {
+            view.read(cx)
+                .search
+                .as_ref()
+                .expect("search bar is open")
+                .pending_chunks
+                == 0
+        });
+        if searched {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(searched, "the search never finished");
+    cx.read(|cx| {
+        let search = view.read(cx).search.as_ref().expect("search bar is open");
+        assert_eq!(search.matches.len(), 12);
+        // The first match on or after the page the search started on.
+        assert_eq!(search.current, Some(0));
+    });
+
+    // The actions step through the matches, wrapping around at both ends.
+    view.update(cx, |view, cx| view.select_next_match(cx));
+    draw(cx);
+    cx.read(|cx| {
+        let search = view.read(cx).search.as_ref().expect("search bar is open");
+        assert_eq!(search.current, Some(1));
+    });
+    view.update(cx, |view, cx| view.select_previous_match(cx));
+    view.update(cx, |view, cx| view.select_previous_match(cx));
+    draw(cx);
+    cx.read(|cx| {
+        let search = view.read(cx).search.as_ref().expect("search bar is open");
+        // Stepped back twice: from match 1 to 0 and on to the last one.
+        assert_eq!(search.current, Some(11));
+    });
+
+    // Closing the search bar clears the matches.
+    view.update_in(cx, |view, window, cx| view.close_search(window, cx));
+    cx.read(|cx| assert!(view.read(cx).search.is_none()));
+    draw(cx);
+}
+
+#[gpui::test]
+async fn outline_sidebar_lists_entries_and_follows_them(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_bytes(outlined_pdf(), cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(900.), px(700.)));
+    draw_until_rendered(&view, cx);
+
+    // Toggling the sidebar fetches the outline.
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_sidebar_action(&ToggleSidebar, window, cx);
+    });
+    let mut loaded = false;
+    for _ in 0..200 {
+        draw(cx);
+        loaded = cx.read(|cx| matches!(view.read(cx).outline, Some(OutlineState::Loaded(_))));
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(loaded, "the outline never loaded");
+
+    let target = cx.read(|cx| {
+        let view = view.read(cx);
+        let Some(OutlineState::Loaded(entries)) = &view.outline else {
+            panic!("the outline is not loaded");
+        };
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].title, "Chapter One");
+        assert_eq!(entries[1].title, "Chapter Two");
+        assert_eq!(entries[2].title, "Section 2.1");
+        assert_eq!((entries[0].level, entries[2].level), (0, 1));
+        entries[1].target.clone()
+    });
+
+    // Following an entry scrolls to its target: page 2, 72 points down.
+    view.update(cx, |view, cx| view.follow_link(target, cx));
+    draw(cx);
+    cx.read(|cx| {
+        let anchor = view.read(cx).top_anchor().expect("a position");
+        assert_eq!(anchor.page_index, 1);
+        assert!((anchor.y - 72.).abs() < 1., "scrolled to {anchor:?}");
+    });
+
+    // Toggling again hides the sidebar, and the entries are kept for next time.
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_sidebar_action(&ToggleSidebar, window, cx);
+    });
+    cx.read(|cx| {
+        let view = view.read(cx);
+        assert!(!view.sidebar_open);
+        assert!(matches!(view.outline, Some(OutlineState::Loaded(_))));
+    });
+}
+
+#[gpui::test]
+async fn dual_page_spreads_pair_and_navigate_pages(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_view(5, cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(1600.), px(700.)));
+    draw_until_rendered(&view, cx);
+
+    // Single pages: every page has its own row.
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let layout = view.layout.as_ref().unwrap();
+        assert_eq!(layout.spread, PageSpread::Single);
+        assert!(layout.pages[1].top() > layout.pages[0].top());
+    });
+
+    // Dual odd: the first page is alone, pages 2 and 3 share a row.
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_dual_page_action(&ToggleDualPage, window, cx);
+    });
+    draw(cx);
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let layout = view.layout.as_ref().unwrap();
+        assert_eq!(layout.spread, PageSpread::DualOdd);
+        // The first page sits alone above the pair.
+        assert!(layout.pages[1].top() > layout.pages[0].bottom());
+        assert_eq!(layout.pages[1].top(), layout.pages[2].top());
+        assert!(layout.pages[2].left() > layout.pages[1].right());
+        assert!(layout.pages[3].top() > layout.pages[1].top());
+    });
+
+    // Dual even: the first two pages share a row, the last page is alone.
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_dual_page_action(&ToggleDualPage, window, cx);
+    });
+    draw(cx);
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let layout = view.layout.as_ref().unwrap();
+        assert_eq!(layout.spread, PageSpread::DualEven);
+        assert_eq!(layout.pages[0].top(), layout.pages[1].top());
+        assert_eq!(layout.pages[2].top(), layout.pages[3].top());
+        assert!(layout.pages[4].top() > layout.pages[2].top());
+    });
+
+    // Page navigation works inside a spread: the pair's row moves to the top.
+    view.update(cx, |view, cx| view.go_to_page(2, cx));
+    draw(cx);
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let layout = view.layout.as_ref().unwrap();
+        assert_eq!(
+            view.scroll.scroll_position().y,
+            layout.pages[2].top() - PAGE_GAP / 2.
+        );
+    });
+}
+
+#[gpui::test]
+async fn selecting_text_copies_the_dragged_range(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_bytes(sample_document(), cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(900.), px(700.)));
+    draw_until_rendered(&view, cx);
+    // The text of the visible pages arrives from the worker.
+    let mut text_loaded = false;
+    for _ in 0..200 {
+        draw(cx);
+        text_loaded = cx.read(|cx| {
+            matches!(
+                view.read(cx).texts.pages.get(&0),
+                Some(PageTextsState::Loaded(_))
+            )
+        });
+        if text_loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(text_loaded, "the page text never arrived");
+
+    // A window position over the heading "Chapter 1: Vectors", which starts
+    // 72 points from the left and is drawn near the top of the page.
+    let window_point = |cx: &mut VisualTestContext, x: f32, y: f32| {
+        cx.read(|cx| {
+            let view = view.read(cx);
+            let layout = view.layout.as_ref().unwrap();
+            view.scroll.viewport_bounds().origin - view.scroll.scroll_position()
+                + layout.pages[0].origin
+                + point(px(x * layout.zoom), px(y * layout.zoom))
+        })
+    };
+
+    // Dragging across the heading selects it; Ctrl-C copies it. The end point
+    // lands on the heading's last words, which are part of the selection.
+    let start = window_point(cx, 80., 85.);
+    let end = window_point(cx, 320., 85.);
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+    draw(cx);
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let selection = view.selection.expect("a selection");
+        assert_eq!(selection.start.page_index, 0);
+        assert_eq!(selection.end.page_index, 0);
+        assert!(selection.start < selection.end);
+    });
+
+    cx.focus(&view);
+    cx.dispatch_action(Copy);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap_or_default();
+    assert!(
+        copied.starts_with("Chapter") && copied.contains("Vector"),
+        "copied {copied:?}"
+    );
+
+    // Clicking the page without dragging clears the selection again.
+    let click = window_point(cx, 80., 85.);
+    cx.simulate_click(click, gpui::Modifiers::none());
+    draw(cx);
+    cx.read(|cx| assert!(view.read(cx).selection.is_none()));
+}
+
+#[gpui::test]
+async fn sidebar_lists_annotations(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_bytes(annotated_pdf(), cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(900.), px(700.)));
+    draw_until_rendered(&view, cx);
+
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_sidebar_action(&ToggleSidebar, window, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.show_sidebar_tab(SidebarTab::Annotations, cx)
+    });
+    let mut loaded = false;
+    for _ in 0..200 {
+        draw(cx);
+        loaded =
+            cx.read(|cx| matches!(view.read(cx).annotations, Some(AnnotationsState::Loaded(_))));
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(loaded, "the annotations never arrived");
+
+    let note_rect = cx.read(|cx| {
+        let view = view.read(cx);
+        let Some(AnnotationsState::Loaded(entries)) = &view.annotations else {
+            panic!("the annotations are not loaded");
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, kkpdf_zed::AnnotationKind::Note);
+        assert_eq!(entries[0].contents, "Read this first");
+        assert_eq!(entries[1].kind, kkpdf_zed::AnnotationKind::Highlight);
+        assert_eq!(entries[1].contents, "highlighted words");
+        assert!(entries[0].page_index == 0 && entries[1].page_index == 0);
+        entries[0].rect
+    });
+
+    // Following an annotation reveals and briefly highlights its rectangle.
+    view.update(cx, |view, cx| {
+        let Some(rect) = note_rect else {
+            panic!("the note has no rectangle");
+        };
+        view.reveal_boxes(
+            vec![PdfBox {
+                page_index: 0,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            }],
+            cx,
+        );
+    });
+    draw(cx);
+    cx.read(|cx| assert_eq!(view.read(cx).highlight.len(), 1));
+}
+
+#[gpui::test]
+async fn thumbnails_render_in_chunks(cx: &mut TestAppContext) {
+    let Some((view, cx)) = open_pdf_view(3, cx).await else {
+        return;
+    };
+    cx.simulate_resize(size(px(900.), px(700.)));
+    draw_until_rendered(&view, cx);
+
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_sidebar_action(&ToggleSidebar, window, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.show_sidebar_tab(SidebarTab::Thumbnails, cx)
+    });
+    let mut rendered = 0;
+    for _ in 0..200 {
+        draw(cx);
+        rendered = cx.read(|cx| {
+            view.read(cx)
+                .thumbnails
+                .as_ref()
+                .map(|state| state.thumbnails.iter().flatten().count())
+                .unwrap_or(0)
+        });
+        if rendered == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rendered, 3, "the thumbnails never finished rendering");
+    cx.read(|cx| {
+        let view = view.read(cx);
+        let state = view.thumbnails.as_ref().unwrap();
+        for thumbnail in state.thumbnails.iter().flatten() {
+            assert!(thumbnail.width > 0 && thumbnail.height > 0);
+        }
     });
 }

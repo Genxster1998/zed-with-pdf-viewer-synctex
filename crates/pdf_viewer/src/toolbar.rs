@@ -7,7 +7,10 @@ use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::It
 
 use crate::{
     layout::ZoomMode,
-    pdf_view::{ActualSize, FitPage, FitWidth, NextPage, PdfView, PreviousPage, ZoomIn, ZoomOut},
+    pdf_view::{
+        ActualSize, FirstPage, FitPage, FitWidth, LastPage, NextPage, PdfView, PreviousPage,
+        Search, ToggleDualPage, ToggleSidebar, ZoomIn, ZoomOut,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +166,8 @@ impl Render for PdfViewToolbarControls {
         let current_page = view.current_page();
         let zoom_mode = view.zoom_mode();
         let zoom_percent = (view.zoom() * 100.).round() as u32;
+        let sidebar_open = view.sidebar_open();
+        let dual_page = view.page_spread() != crate::layout::PageSpread::Single;
 
         let button =
             |id: &'static str, icon: IconName, tooltip: &'static str, action: Box<dyn Action>| {
@@ -178,6 +183,15 @@ impl Render for PdfViewToolbarControls {
 
         h_flex()
             .gap_1()
+            .child(
+                button(
+                    "pdf-first-page",
+                    IconName::ArrowUp,
+                    "First Page",
+                    FirstPage.boxed_clone(),
+                )
+                .disabled(current_page == 0),
+            )
             .child(
                 button(
                     "pdf-previous-page",
@@ -212,6 +226,40 @@ impl Render for PdfViewToolbarControls {
                 )
                 .disabled(current_page + 1 >= page_count),
             )
+            .child(
+                button(
+                    "pdf-last-page",
+                    IconName::ArrowDown,
+                    "Last Page",
+                    LastPage.boxed_clone(),
+                )
+                .disabled(current_page + 1 >= page_count),
+            )
+            .child(Divider::vertical())
+            .child(
+                button(
+                    "pdf-toggle-dual-page",
+                    IconName::Book,
+                    "Dual Page",
+                    ToggleDualPage.boxed_clone(),
+                )
+                .toggle_state(dual_page),
+            )
+            .child(
+                button(
+                    "pdf-toggle-sidebar",
+                    IconName::ListTree,
+                    "Toggle Sidebar",
+                    ToggleSidebar.boxed_clone(),
+                )
+                .toggle_state(sidebar_open),
+            )
+            .child(button(
+                "pdf-search",
+                IconName::MagnifyingGlass,
+                "Search in Document",
+                Search.boxed_clone(),
+            ))
             .child(Divider::vertical())
             .child(button(
                 "pdf-zoom-out",

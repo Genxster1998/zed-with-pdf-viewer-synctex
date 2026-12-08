@@ -8,8 +8,10 @@ use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use kkpdf_zed::PageDimensions;
 use serde::{Deserialize, Serialize};
 
-/// Vertical space between consecutive pages.
+/// Vertical space between consecutive rows of pages.
 pub const PAGE_GAP: Pixels = px(12.);
+/// Horizontal space between the pages of a dual-page spread.
+pub const SPREAD_GAP: Pixels = px(12.);
 /// Space between the pages and the edges of the scrollable content.
 pub const CONTENT_PADDING: Pixels = px(16.);
 
@@ -34,15 +36,29 @@ pub enum ZoomMode {
 
 impl ZoomMode {
     /// Resolves the mode to a concrete zoom for a viewport of the given size.
-    pub fn resolve(self, pages: &[PageDimensions], viewport: Size<Pixels>) -> f32 {
+    pub fn resolve(
+        self,
+        pages: &[PageDimensions],
+        spread: PageSpread,
+        viewport: Size<Pixels>,
+    ) -> f32 {
         let available = |extent: Pixels| f32::from(extent - CONTENT_PADDING * 2.).max(1.);
         let widest = pages.iter().map(|page| page.width).fold(0., f32::max);
         let tallest = pages.iter().map(|page| page.height).fold(0., f32::max);
+        // Fit modes fit a whole row of the spread, not a single page.
+        let widest_row = widest_row_width(pages, spread);
+        let row_extra = if spread == PageSpread::Single {
+            0.
+        } else {
+            f32::from(SPREAD_GAP)
+        };
         let zoom = match self {
             ZoomMode::Fixed(zoom) => zoom,
             _ if widest <= 0. || tallest <= 0. => 1.,
-            ZoomMode::FitWidth => available(viewport.width) / widest,
-            ZoomMode::Auto => (available(viewport.width) / widest).min(AUTO_ZOOM_MAX),
+            ZoomMode::FitWidth => (available(viewport.width) - row_extra).max(1.) / widest_row,
+            ZoomMode::Auto => {
+                ((available(viewport.width) - row_extra).max(1.) / widest_row).min(AUTO_ZOOM_MAX)
+            }
             ZoomMode::FitPage => {
                 (available(viewport.width) / widest).min(available(viewport.height) / tallest)
             }
@@ -51,33 +67,135 @@ impl ZoomMode {
     }
 }
 
-/// Positions of every page for one zoom level and viewport width.
+/// How pages are grouped into rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PageSpread {
+    /// One page per row.
+    #[default]
+    Single,
+    /// Two pages per row, with the first page alone like a book's cover:
+    /// [1], [2, 3], [4, 5]...
+    DualOdd,
+    /// Two pages per row, starting with the first two pages: [1, 2], [3, 4]...
+    DualEven,
+}
+
+impl PageSpread {
+    /// The rows of a document with `page_count` pages: each item is the index
+    /// of the row's first page and how many pages it holds.
+    fn rows(self, page_count: usize) -> impl Iterator<Item = (usize, usize)> {
+        let mut first = 0;
+        std::iter::from_fn(move || {
+            if first >= page_count {
+                return None;
+            }
+            let count = (self.row_len(first)).min(page_count - first);
+            let row = (first, count);
+            first += count;
+            Some(row)
+        })
+    }
+
+    /// Pages a row starting at `first` holds, ignoring the page count.
+    fn row_len(self, first: usize) -> usize {
+        match self {
+            PageSpread::Single => 1,
+            // The first page of a dual-odd layout sits alone.
+            PageSpread::DualOdd if first == 0 => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// The widest a row of the spread is, in PDF points, excluding its gap.
+fn widest_row_width(pages: &[PageDimensions], spread: PageSpread) -> f32 {
+    let mut widest: f32 = 0.;
+    for (first, count) in spread.rows(pages.len()) {
+        let row = pages[first..first + count]
+            .iter()
+            .map(|page| page.width)
+            .sum::<f32>();
+        widest = widest.max(row);
+    }
+    widest.max(0.)
+}
+
+/// One row of the layout: which pages it holds and where it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageRow {
+    /// Index of the row's first page.
+    first_page: usize,
+    page_count: usize,
+    bounds: Bounds<Pixels>,
+}
+
+/// Positions of every page for one zoom level, spread and viewport width.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageLayout {
     pub zoom: f32,
+    pub spread: PageSpread,
     pub pages: Vec<Bounds<Pixels>>,
+    rows: Vec<PageRow>,
     pub content_size: Size<Pixels>,
 }
 
 impl PageLayout {
-    pub fn new(pages: &[PageDimensions], zoom: f32, viewport_width: Pixels) -> Self {
-        let widest = pages
-            .iter()
-            .map(|page| px(page.width * zoom))
-            .fold(Pixels::ZERO, Pixels::max);
-        let content_width = (widest + CONTENT_PADDING * 2.).max(viewport_width);
+    pub fn new(
+        pages: &[PageDimensions],
+        zoom: f32,
+        viewport_width: Pixels,
+        spread: PageSpread,
+    ) -> Self {
+        // The pixel sizes of every row's pages, and the rows' extents.
+        struct RowLayout {
+            first_page: usize,
+            page_count: usize,
+            sizes: Vec<Size<Pixels>>,
+        }
+        let mut row_layouts = Vec::new();
+        let mut widest_row = Pixels::ZERO;
+        for (first, count) in spread.rows(pages.len()) {
+            let sizes: Vec<Size<Pixels>> = pages[first..first + count]
+                .iter()
+                .map(|page| size(px(page.width * zoom), px(page.height * zoom)))
+                .collect();
+            let row_width = sizes.iter().map(|size| size.width).sum::<Pixels>()
+                + SPREAD_GAP * (count - 1) as f32;
+            widest_row = widest_row.max(row_width);
+            row_layouts.push(RowLayout {
+                first_page: first,
+                page_count: count,
+                sizes,
+            });
+        }
 
+        let mut rows = Vec::with_capacity(row_layouts.len());
+        let mut page_bounds = Vec::with_capacity(pages.len());
+        let content_width = (widest_row + CONTENT_PADDING * 2.).max(viewport_width);
         let mut y = CONTENT_PADDING;
-        let page_bounds = pages
-            .iter()
-            .map(|page| {
-                let page_size = size(px(page.width * zoom), px(page.height * zoom));
-                let origin = point((content_width - page_size.width) / 2., y);
-                y += page_size.height + PAGE_GAP;
-                Bounds::new(origin, page_size)
-            })
-            .collect::<Vec<_>>();
-        let content_height = if page_bounds.is_empty() {
+        for row in &row_layouts {
+            let row_width = row.sizes.iter().map(|size| size.width).sum::<Pixels>()
+                + SPREAD_GAP * (row.page_count - 1) as f32;
+            let row_height = row
+                .sizes
+                .iter()
+                .map(|size| size.height)
+                .max()
+                .unwrap_or(Pixels::ZERO);
+            let left = (content_width - row_width) / 2.;
+            rows.push(PageRow {
+                first_page: row.first_page,
+                page_count: row.page_count,
+                bounds: Bounds::new(point(left, y), size(row_width, row_height)),
+            });
+            let mut x = left;
+            for size in &row.sizes {
+                page_bounds.push(Bounds::new(point(x, y), *size));
+                x += size.width + SPREAD_GAP;
+            }
+            y += row_height + PAGE_GAP;
+        }
+        let content_height = if rows.is_empty() {
             CONTENT_PADDING * 2.
         } else {
             y - PAGE_GAP + CONTENT_PADDING
@@ -85,28 +203,50 @@ impl PageLayout {
 
         Self {
             zoom,
+            spread,
             pages: page_bounds,
+            rows,
             content_size: size(content_width, content_height),
         }
     }
 
     /// Indices of pages that intersect the vertical range `top..bottom`.
     pub fn pages_in_range(&self, top: Pixels, bottom: Pixels) -> std::ops::Range<usize> {
-        let start = self.pages.partition_point(|page| page.bottom() < top);
-        let end = self.pages.partition_point(|page| page.top() <= bottom);
-        start..end.max(start)
+        let start = self.rows.partition_point(|row| row.bounds.bottom() < top);
+        let end = self.rows.partition_point(|row| row.bounds.top() <= bottom);
+        if start >= end {
+            // The range falls in a gap between rows, or below the last one.
+            return start..start;
+        }
+        let first_page = self.rows[start].first_page;
+        let last_row = &self.rows[end - 1];
+        first_page..last_row.first_page + last_row.page_count
     }
 
-    /// The page that a content-space y coordinate falls on, or the nearest one.
-    pub fn page_at_y(&self, y: Pixels) -> usize {
-        self.pages
-            .partition_point(|page| page.bottom() + PAGE_GAP / 2. < y)
-            .min(self.pages.len().saturating_sub(1))
+    /// The page at a content-space point, picking the one whose horizontal
+    /// half contains the point in a dual-page row.
+    fn page_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let row_index = self
+            .rows
+            .partition_point(|row| row.bounds.bottom() + PAGE_GAP / 2. < position.y)
+            .min(self.rows.len().saturating_sub(1));
+        let row = self.rows.get(row_index)?;
+        if row.page_count == 1 {
+            return Some(row.first_page);
+        }
+        let left = self.pages.get(row.first_page)?;
+        let right = self.pages.get(row.first_page + 1)?;
+        let middle = (left.right() + right.left()) / 2.;
+        Some(if position.x < middle {
+            row.first_page
+        } else {
+            row.first_page + 1
+        })
     }
 
     /// Converts a content-space point into a page-relative anchor that survives relayout.
     pub fn anchor_at(&self, position: Point<Pixels>) -> Option<PageAnchor> {
-        let page_index = self.page_at_y(position.y);
+        let page_index = self.page_at(position)?;
         let page = self.pages.get(page_index)?;
         Some(PageAnchor {
             page_index,
@@ -204,7 +344,7 @@ mod tests {
     #[test]
     fn layout_stacks_and_centers_pages() {
         let pages = [letter(), PageDimensions::new(306., 396.)];
-        let layout = PageLayout::new(&pages, 1., px(1000.));
+        let layout = PageLayout::new(&pages, 1., px(1000.), PageSpread::Single);
         assert_eq!(layout.content_size.width, px(1000.));
         assert_eq!(layout.pages[0].origin, point(px(194.), CONTENT_PADDING));
         assert_eq!(layout.pages[1].top(), CONTENT_PADDING + px(792.) + PAGE_GAP);
@@ -217,7 +357,7 @@ mod tests {
 
     #[test]
     fn wide_pages_widen_the_content() {
-        let layout = PageLayout::new(&[letter()], 2., px(500.));
+        let layout = PageLayout::new(&[letter()], 2., px(500.), PageSpread::Single);
         assert_eq!(layout.content_size.width, px(1224.) + CONTENT_PADDING * 2.);
         assert_eq!(layout.pages[0].left(), CONTENT_PADDING);
     }
@@ -226,18 +366,81 @@ mod tests {
     fn zoom_modes_resolve_against_the_viewport() {
         let pages = [letter()];
         let viewport = size(px(612. + 32.), px(396. + 32.));
-        assert_eq!(ZoomMode::FitWidth.resolve(&pages, viewport), 1.);
-        assert_eq!(ZoomMode::FitPage.resolve(&pages, viewport), 0.5);
-        assert_eq!(ZoomMode::Fixed(3.).resolve(&pages, viewport), 3.);
+        assert_eq!(
+            ZoomMode::FitWidth.resolve(&pages, PageSpread::Single, viewport),
+            1.
+        );
+        assert_eq!(
+            ZoomMode::FitPage.resolve(&pages, PageSpread::Single, viewport),
+            0.5
+        );
+        assert_eq!(
+            ZoomMode::Fixed(3.).resolve(&pages, PageSpread::Single, viewport),
+            3.
+        );
         let huge = size(px(10_000.), px(10_000.));
-        assert_eq!(ZoomMode::Auto.resolve(&pages, huge), AUTO_ZOOM_MAX);
-        assert_eq!(ZoomMode::Fixed(1000.).resolve(&pages, huge), MAX_ZOOM);
+        assert_eq!(
+            ZoomMode::Auto.resolve(&pages, PageSpread::Single, huge),
+            AUTO_ZOOM_MAX
+        );
+        assert_eq!(
+            ZoomMode::Fixed(1000.).resolve(&pages, PageSpread::Single, huge),
+            MAX_ZOOM
+        );
+    }
+
+    #[test]
+    fn dual_spreads_pair_pages_into_rows() {
+        let pages = vec![letter(); 5];
+        for (spread, rows) in [
+            (PageSpread::DualOdd, vec![vec![0], vec![1, 2], vec![3, 4]]),
+            (PageSpread::DualEven, vec![vec![0, 1], vec![2, 3], vec![4]]),
+        ] {
+            let layout = PageLayout::new(&pages, 1., px(500.), spread);
+            assert_eq!(layout.spread, spread);
+            for (row_index, expected) in rows.iter().enumerate() {
+                let row = &layout.rows[row_index];
+                let row_pages: Vec<usize> =
+                    (row.first_page..row.first_page + row.page_count).collect();
+                assert_eq!(&row_pages, expected, "row {row_index}");
+                // The pages of a row share their top edge and sit side by side.
+                assert_eq!(
+                    layout.pages[expected[0]].top(),
+                    row.bounds.origin.y,
+                    "row {row_index} top"
+                );
+                if expected.len() == 2 {
+                    assert_eq!(
+                        layout.pages[expected[1]].left(),
+                        layout.pages[expected[0]].right() + SPREAD_GAP
+                    );
+                    assert_eq!(row.bounds.size.width, px(612.) * 2. + SPREAD_GAP);
+                }
+            }
+            // Consecutive rows are separated by the page gap.
+            assert_eq!(
+                layout.rows[1].bounds.top() - layout.rows[0].bounds.bottom(),
+                PAGE_GAP
+            );
+        }
+    }
+
+    #[test]
+    fn dual_spreads_fit_the_pair_when_fitting_width() {
+        let pages = vec![letter(); 4];
+        let viewport = size(px(612. * 2. + 32.), px(100.));
+        let zoom = ZoomMode::FitWidth.resolve(&pages, PageSpread::DualEven, viewport);
+        // The spread's gap is subtracted from the available width, so the pair
+        // fits: (1224 - 12) / 1224.
+        assert_eq!(zoom, 1212. / 1224.);
+        let layout = PageLayout::new(&pages, zoom, viewport.width, PageSpread::DualEven);
+        assert!(layout.rows[0].bounds.right() <= viewport.width - CONTENT_PADDING);
     }
 
     #[test]
     fn visible_page_ranges() {
         let pages = vec![letter(); 5];
-        let layout = PageLayout::new(&pages, 1., px(800.));
+        let layout = PageLayout::new(&pages, 1., px(800.), PageSpread::Single);
         assert_eq!(layout.pages_in_range(px(0.), px(100.)), 0..1);
         let second_top = layout.pages[1].top();
         // A range that lies entirely in the gap between pages touches neither.
@@ -250,22 +453,52 @@ mod tests {
             0..2
         );
         assert_eq!(layout.pages_in_range(px(1e9), px(2e9)), 5..5);
-        assert_eq!(layout.page_at_y(second_top + px(10.)), 1);
-        assert_eq!(layout.page_at_y(px(1e9)), 4);
+    }
+
+    #[test]
+    fn visible_page_ranges_cover_spreads() {
+        let pages = vec![letter(); 5];
+        let layout = PageLayout::new(&pages, 1., px(1600.), PageSpread::DualOdd);
+        let second_row_top = layout.rows[1].bounds.top();
+        // A range that touches the first row's band selects its pages and the
+        // pair's.
+        let range =
+            layout.pages_in_range(second_row_top - PAGE_GAP - px(5.), second_row_top + px(5.));
+        assert_eq!(range, 0..3);
+        // The middle of the second row selects its pair.
+        let middle = layout.rows[1].bounds.top() + px(400.);
+        assert_eq!(layout.pages_in_range(middle, middle + px(1.)), 1..3);
     }
 
     #[test]
     fn anchors_survive_zoom_changes() {
         let pages = vec![letter(); 3];
-        let before = PageLayout::new(&pages, 1., px(800.));
+        let before = PageLayout::new(&pages, 1., px(800.), PageSpread::Single);
         let position = before.pages[1].origin + point(px(100.), px(200.));
         let anchor = before.anchor_at(position).unwrap();
         assert_eq!((anchor.page_index, anchor.x, anchor.y), (1, 100., 200.));
 
-        let after = PageLayout::new(&pages, 2., px(800.));
+        let after = PageLayout::new(&pages, 2., px(800.), PageSpread::Single);
         assert_eq!(
             after.position_of(anchor).unwrap(),
             after.pages[1].origin + point(px(200.), px(400.))
+        );
+    }
+
+    #[test]
+    fn anchors_pick_the_page_under_the_point_in_a_spread() {
+        let pages = vec![letter(); 3];
+        let layout = PageLayout::new(&pages, 1., px(1600.), PageSpread::DualOdd);
+        let row = layout.rows[1].bounds;
+        let left = layout.anchor_at(point(layout.pages[1].left() + px(10.), row.top() + px(10.)));
+        let right = layout.anchor_at(point(layout.pages[2].left() + px(10.), row.top() + px(10.)));
+        assert_eq!(left.unwrap().page_index, 1);
+        assert_eq!(right.unwrap().page_index, 2);
+        // A spread-stable anchor restores to the same spot in the same spread.
+        let same = layout.position_of(right.unwrap()).unwrap();
+        assert_eq!(
+            same,
+            point(layout.pages[2].left() + px(10.), row.top() + px(10.))
         );
     }
 

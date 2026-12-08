@@ -121,6 +121,56 @@ pub fn sample_document() -> Vec<u8> {
     assemble(&objects)
 }
 
+/// A two-page PDF with an outline: two chapters, the second with a section.
+/// `Chapter One` points at page 1 at (72, 720) in page coordinates, `Chapter Two`
+/// at page 2 at (72, 720), and `Section 2.1` at page 2 fitted horizontally
+/// at y = 400.
+///
+/// Objects: 1 catalog, 2 pages, 3 outlines root, 4..6 outline entries, 7 contents,
+/// 8..9 pages.
+pub fn outlined_pdf() -> Vec<u8> {
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [8 0 R 9 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Outlines /First 4 0 R /Last 5 0 R >>".to_vec(),
+        b"<< /Title (Chapter One) /Parent 3 0 R /Next 5 0 R /Dest [8 0 R /XYZ 72 720 null] >>"
+            .to_vec(),
+        b"<< /Title (Chapter Two) /Parent 3 0 R /Prev 4 0 R /First 6 0 R /Last 6 0 R \
+           /Dest [9 0 R /XYZ 72 720 null] >>"
+            .to_vec(),
+        b"<< /Title (Section 2.1) /Parent 5 0 R /Dest [9 0 R /FitH 400] >>".to_vec(),
+        stream("", b"0 0 0 rg 72 700 468 20 re f\n"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R >>".to_vec(),
+    ];
+    assemble(&objects)
+}
+
+/// A one-page PDF with a note annotation and a highlight annotation, for the
+/// sidebar's annotations list.
+///
+/// Objects: 1 catalog, 2 pages, 3 font, 4 contents, 5 page, 6 note annotation,
+/// 7 highlight annotation.
+pub fn annotated_pdf() -> Vec<u8> {
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream(
+            "",
+            b"BT /F1 12 Tf 0 0 0 rg 72 700 Td (Hello annotated world) Tj ET\n",
+        ),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+           /Resources << /Font << /F1 3 0 R >> >> /Annots [6 0 R 7 0 R] >>"
+            .to_vec(),
+        b"<< /Type /Annot /Subtype /Text /Rect [100 600 120 620] /Contents (Read this first) >>"
+            .to_vec(),
+        b"<< /Type /Annot /Subtype /Highlight /Rect [72 690 300 710] /Contents (highlighted words) >>"
+            .to_vec(),
+    ];
+    assemble(&objects)
+}
+
 /// Three US Letter pages with links on the first and last page, as LaTeX's hyperref
 /// writes them: a named destination like an equation reference, a direct destination,
 /// a web link, and a link to a page without a position. The last page's media box
