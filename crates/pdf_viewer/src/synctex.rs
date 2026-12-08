@@ -21,6 +21,7 @@ use gpui::{App, AppContext as _, Context, Task, TaskExt as _, Window, actions};
 use language::Point;
 use project::Project;
 use remote::{Interactive, RemoteClient};
+use util::ResultExt as _;
 use workspace::{OpenOptions, OpenVisible, Toast, Workspace, notifications::NotificationId};
 
 use crate::pdf_view::PdfView;
@@ -309,6 +310,10 @@ fn synctex_stem(file_name: &str) -> Option<&str> {
 trait FileListing {
     fn is_file(&self, path: &Path) -> bool;
 
+    /// When `path` was last modified, or `None` when it doesn't exist or the host doesn't
+    /// report it.
+    fn modified(&self, path: &Path) -> Option<SystemTime>;
+
     /// Stems of the SyncTeX files directly in `dir` with their modification times, or
     /// `None` when `dir` is outside the project and the search should stop.
     fn synctex_files(&self, dir: &Path) -> Option<Vec<(SystemTime, String)>>;
@@ -322,6 +327,12 @@ struct LocalFiles<'a> {
 impl FileListing for LocalFiles<'_> {
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn modified(&self, path: &Path) -> Option<SystemTime> {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
     }
 
     fn synctex_files(&self, dir: &Path) -> Option<Vec<(SystemTime, String)>> {
@@ -356,6 +367,14 @@ impl FileListing for ProjectFiles<'_> {
             .is_some_and(|entry| entry.is_file())
     }
 
+    fn modified(&self, path: &Path) -> Option<SystemTime> {
+        let project_path = self.project.find_project_path(path, self.cx)?;
+        self.project
+            .entry_for_path(&project_path, self.cx)?
+            .mtime
+            .map(|mtime| mtime.timestamp_for_user())
+    }
+
     fn synctex_files(&self, dir: &Path) -> Option<Vec<(SystemTime, String)>> {
         let dir = self.project.find_project_path(dir, self.cx)?;
         let worktree = self
@@ -380,11 +399,14 @@ impl FileListing for ProjectFiles<'_> {
 /// PDFs with SyncTeX data that `source` may have been compiled into, most likely first:
 /// the given open PDFs, the PDF named after `source`, then PDFs next to `source` or in
 /// its parent directories within the project, most recently built first.
+///
+/// Each PDF comes with whether its SyncTeX data is older than the PDF itself, which means
+/// the boxes it reports belong to an earlier build.
 fn candidate_pdfs(
     source: &Path,
     open_pdfs: Vec<PathBuf>,
     files: &impl FileListing,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, bool)> {
     let mut candidates = open_pdfs;
     candidates.push(source.with_extension("pdf"));
     for dir in source.ancestors().skip(1) {
@@ -403,9 +425,30 @@ fn candidate_pdfs(
         files.is_file(&pdf.with_extension("synctex.gz"))
             || files.is_file(&pdf.with_extension("synctex"))
     };
+    // A PDF rebuilt without SyncTeX keeps the `.synctex.gz` of the earlier build next to
+    // it, whose boxes point into that earlier build. Those PDFs still open, but last, and
+    // `show_in_pdf` warns about them.
+    let is_stale = |pdf: &Path| {
+        let synctex_modified = files
+            .modified(&pdf.with_extension("synctex.gz"))
+            .or_else(|| files.modified(&pdf.with_extension("synctex")));
+        let Some((synctex_modified, pdf_modified)) = synctex_modified.zip(files.modified(pdf))
+        else {
+            return false;
+        };
+        pdf_modified > synctex_modified
+    };
     let mut seen = HashSet::new();
-    candidates
-        .retain(|pdf| seen.insert(pdf.clone()) && files.is_file(pdf) && has_synctex_data(pdf));
+    let mut candidates: Vec<(PathBuf, bool)> = candidates
+        .into_iter()
+        .filter(|pdf| seen.insert(pdf.clone()) && files.is_file(pdf) && has_synctex_data(pdf))
+        .map(|pdf| {
+            let stale = is_stale(&pdf);
+            (pdf, stale)
+        })
+        .collect();
+    // The sort is stable, so the order found above survives within each group.
+    candidates.sort_by_key(|(_, stale)| *stale);
     candidates
 }
 
@@ -457,17 +500,17 @@ pub(crate) fn show_in_pdf(
     // Remote projects are searched through their worktrees, and `synctex` runs on the
     // remote machine; local ones are searched on disk in the background.
     let project = workspace.project().read(cx);
-    let commands: Task<Result<Vec<(PathBuf, SyncTexCommand)>>> = match project.remote_client() {
+    let commands: Task<Vec<(PathBuf, bool, SyncTexCommand)>> = match project.remote_client() {
         Some(remote_client) => {
             let remote_client = remote_client.read(cx);
             let files = ProjectFiles { project, cx };
             Task::ready(
                 candidate_pdfs(&source, open_pdfs, &files)
                     .into_iter()
-                    .map(|pdf| {
-                        let command =
-                            SyncTexCommand::view(Some(remote_client), &source, row, &pdf)?;
-                        Ok((pdf, command))
+                    .filter_map(|(pdf, stale)| {
+                        let command = SyncTexCommand::view(Some(remote_client), &source, row, &pdf)
+                            .log_err()?;
+                        Some((pdf, stale, command))
                     })
                     .collect(),
             )
@@ -482,9 +525,9 @@ pub(crate) fn show_in_pdf(
             cx.background_spawn(async move {
                 candidate_pdfs(&source, open_pdfs, &LocalFiles { root: &root })
                     .into_iter()
-                    .map(|pdf| {
-                        let command = SyncTexCommand::view(None, &source, row, &pdf)?;
-                        Ok((pdf, command))
+                    .filter_map(|(pdf, stale)| {
+                        let command = SyncTexCommand::view(None, &source, row, &pdf).log_err()?;
+                        Some((pdf, stale, command))
                     })
                     .collect()
             })
@@ -495,17 +538,41 @@ pub(crate) fn show_in_pdf(
         let commands = commands.await;
         let found = cx
             .background_spawn(async move {
-                for (pdf, command) in commands? {
-                    let boxes = parse_view_output(&command.run().await?);
-                    if !boxes.is_empty() {
-                        return Ok(Some((pdf, boxes)));
+                // One broken `.synctex.gz` must not hide the build next to it, so a
+                // candidate that fails is remembered and the search carries on.
+                let mut last_error = None;
+                for (pdf, stale, command) in commands {
+                    match command.run().await {
+                        Ok(output) => {
+                            let boxes = parse_view_output(&output);
+                            if !boxes.is_empty() {
+                                return Ok(Some((pdf, boxes, stale)));
+                            }
+                        }
+                        Err(error) => {
+                            last_error.get_or_insert(error);
+                        }
                     }
                 }
-                anyhow::Ok(None)
+                match last_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                }
             })
             .await;
         workspace.update_in(cx, |workspace, window, cx| match found {
-            Ok(Some((pdf, boxes))) => reveal_in_pdf(workspace, pdf, boxes, window, cx),
+            Ok(Some((pdf, boxes, stale))) => {
+                reveal_in_pdf(workspace, pdf, boxes, window, cx);
+                if stale {
+                    show_message(
+                        workspace,
+                        "This PDF is newer than its SyncTeX data, so the jump may be off. \
+                         Rebuild it with SyncTeX enabled, for example `latexmk -pdf -synctex=1`."
+                            .to_string(),
+                        cx,
+                    );
+                }
+            }
             Ok(None) => show_message(
                 workspace,
                 "No PDF with SyncTeX data contains this line. Build it with SyncTeX enabled, \
