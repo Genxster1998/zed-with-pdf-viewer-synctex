@@ -42,7 +42,7 @@ Notes:
 
 ## Tests
 
-The GitHub Actions workflow [`.github/workflows/build-pdf-viewer.yml`](../../.github/workflows/build-pdf-viewer.yml) tests the PDF viewer and builds the Linux x86_64 and macOS Apple Silicon apps on every push to `pdf-viewer`; the visual scenarios and the macOS release DMGs still run on the maintainer's Mac.
+The GitHub Actions workflow [`.github/workflows/build-pdf-viewer.yml`](../../.github/workflows/build-pdf-viewer.yml) tests the PDF viewer and builds the Linux x86_64 and macOS Apple Silicon apps on every push to `pdf-viewer`; the macOS artifact is a "Zed Dev.app" bundle (the fork's bundle identifier, so it installs next to stock Zed) with Pdfium in `Contents/Frameworks`. The visual scenarios and the macOS release DMGs still run on the maintainer's Mac.
 `script/pdf-viewer/check` runs every check below, and must pass before a push or a release.
 
 | What | Command |
