@@ -1608,50 +1608,6 @@
     },
   },
   {
-    "context": "PdfViewer",
-    "bindings": {
-      "ctrl-=": "pdf_viewer::ZoomIn",
-      "ctrl-+": "pdf_viewer::ZoomIn",
-      "ctrl--": "pdf_viewer::ZoomOut",
-      "ctrl-0": "pdf_viewer::FitWidth",
-      "ctrl-1": "pdf_viewer::ActualSize",
-      "ctrl-shift-0": "pdf_viewer::FitPage",
-      "up": "pdf_viewer::ScrollUp",
-      "down": "pdf_viewer::ScrollDown",
-      "pageup": "pdf_viewer::ScrollPageUp",
-      "pagedown": "pdf_viewer::ScrollPageDown",
-      "space": "pdf_viewer::ScrollPageDown",
-      "shift-space": "pdf_viewer::ScrollPageUp",
-      "left": "pdf_viewer::PreviousPage",
-      "right": "pdf_viewer::NextPage",
-      "home": "pdf_viewer::FirstPage",
-      "end": "pdf_viewer::LastPage",
-      "ctrl-home": "pdf_viewer::FirstPage",
-      "ctrl-end": "pdf_viewer::LastPage",
-      "ctrl-g": "pdf_viewer::GoToPage",
-      "ctrl-f": "pdf_viewer::Search",
-      "ctrl-shift-o": "pdf_viewer::ToggleSidebar",
-      "ctrl-shift-d": "pdf_viewer::ToggleDualPage",
-      "ctrl-c": "pdf_viewer::Copy",
-      "ctrl-k r": "editor::RevealInFileManager",
-    },
-  },
-  {
-    "context": "PdfSearchBar",
-    "bindings": {
-      "enter": "pdf_viewer::SearchNext",
-      "shift-enter": "pdf_viewer::SearchPrevious",
-      "escape": "pdf_viewer::SearchDismiss",
-    },
-  },
-  {
-    // Jumps from the line under the cursor to the PDF compiled from it (SyncTeX).
-    "context": "Editor && extension == tex",
-    "bindings": {
-      "ctrl-alt-j": "pdf_viewer::ShowInPdf",
-    },
-  },
-  {
     "context": "ImageViewer",
     "bindings": {
       "ctrl-=": "image_viewer::ZoomIn",
