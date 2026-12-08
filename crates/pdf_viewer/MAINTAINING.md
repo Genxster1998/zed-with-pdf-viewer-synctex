@@ -42,7 +42,7 @@ Notes:
 
 ## Tests
 
-There is no CI: everything runs on the maintainer's Mac.
+The GitHub Actions workflow [`.github/workflows/build-pdf-viewer.yml`](../../.github/workflows/build-pdf-viewer.yml) tests the PDF viewer and builds the Linux app on every push to `pdf-viewer`; the visual scenarios and the macOS release DMGs still run on the maintainer's Mac.
 `script/pdf-viewer/check` runs every check below, and must pass before a push or a release.
 
 | What | Command |
@@ -165,10 +165,11 @@ git push origin v1.25.0
 script/pdf-viewer/release
 ```
 
-The fork runs no GitHub Actions workflows, but upstream adds workflows over time, so disable any that became active:
+The fork runs no upstream GitHub Actions workflows, but upstream adds workflows over time, so disable any that became active (keep the fork's own build workflow enabled):
 
 ```bash
-gh workflow list --all --json path,state --jq '.[] | select(.state == "active") | .path' \
+gh workflow list --all --json path,state \
+  --jq '.[] | select(.state == "active") | .path | select(endswith("build-pdf-viewer.yml") | not)' \
   | while read -r workflow; do gh workflow disable "$(basename "${workflow}")"; done
 ```
 

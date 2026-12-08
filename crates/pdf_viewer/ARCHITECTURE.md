@@ -35,7 +35,7 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block and binding search and outline actions, followed by a `"context": "PdfSearchBar"` block binding Enter, Shift-Enter and Escape, and an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
 | `crates/remote/src/transport.rs` | `remote_server_release`: with `ZED_REMOTE_SERVER_RELEASE_CHANNEL` set at build time, install the official server of that channel, named after the upstream version only. See "Remote development" in MAINTAINING.md. |
 | `crates/remote/src/transport/{ssh,wsl,docker}.rs` | Call `remote_server_release` where they picked the release channel and version of the server to install. |
-| `.github/README.md`, `script/pdf-viewer/*`, `.claude/*` | Fork-only files; upstream never has files at these paths. |
+| `.github/README.md`, `.github/workflows/build-pdf-viewer.yml`, `script/pdf-viewer/*`, `.claude/*` | Fork-only files; upstream never has files at these paths. |
 
 ## How a PDF gets opened
 
