@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::Context as _;
 use editor::{
-    Editor, EditorEvent, EditorSettings, RevealInFileManager, actions::SelectAll,
-    items::entry_git_aware_label_color,
+    Editor, EditorEvent, EditorSettings, RevealInFileManager,
+    actions::SelectAll as EditorSelectAll, items::entry_git_aware_label_color,
 };
 use file_icons::FileIcons;
 use futures::channel::oneshot;
@@ -101,6 +101,8 @@ actions!(
         ToggleDualPage,
         /// Copy the selected text.
         Copy,
+        /// Select every character of the document.
+        SelectAll,
     ]
 );
 
@@ -737,7 +739,9 @@ impl PdfView {
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = &self.search {
             let editor = search.query_editor.clone();
-            editor.update(cx, |editor, cx| editor.select_all(&SelectAll, window, cx));
+            editor.update(cx, |editor, cx| {
+                editor.select_all(&EditorSelectAll, window, cx)
+            });
             editor.focus_handle(cx).focus(window, cx);
             return;
         }
@@ -1561,6 +1565,36 @@ impl PdfView {
             PageSpread::DualEven => PageSpread::Single,
         };
         self.state_changed(cx);
+        cx.notify();
+    }
+
+    fn select_all_action(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let (document, generation, page_count) = {
+            let item = self.pdf_item.read(cx);
+            let document = item.document();
+            (document.id, item.generation(), document.pages.len())
+        };
+        let Some(last_page) = page_count.checked_sub(1) else {
+            return;
+        };
+        // Selecting everything needs the text of every page, so ask for the pages that
+        // haven't been on screen yet. Copying before they arrive says so instead of
+        // dropping them.
+        for page_index in 0..page_count {
+            self.request_text(page_index, document, generation, cx);
+        }
+        self.selection = Some(TextSelection {
+            start: TextPosition {
+                page_index: 0,
+                char_index: 0,
+            },
+            // One past the last character, which selection ranges clamp to each page.
+            end: TextPosition {
+                page_index: last_page,
+                char_index: usize::MAX - 1,
+            },
+        });
+        self.selection_drag = None;
         cx.notify();
     }
 
@@ -2707,6 +2741,7 @@ impl Render for PdfView {
                             .on_action(cx.listener(Self::toggle_dual_page_action))
                             .on_action(cx.listener(Self::reload_action))
                             .on_action(cx.listener(Self::copy_action))
+                            .on_action(cx.listener(Self::select_all_action))
                             .on_action(cx.listener(Self::reveal_in_file_manager))
                             .id("pdf-pages")
                             .flex_1()
