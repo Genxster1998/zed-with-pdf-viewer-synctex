@@ -1,7 +1,8 @@
-# Builds the fork's Zed with the PDF viewer on GitHub's Linux runners, so the
-# app can be built remotely when the local machine is too slow. Uploads the
-# binary bundled with Pdfium as an artifact. The macOS release DMGs stay with
-# script/pdf-viewer/release on the maintainer's Mac.
+# Builds the fork's Zed with the PDF viewer on GitHub's runners, so the app can
+# be built remotely when the local machine is too slow. Uploads the binary
+# bundled with Pdfium as an artifact for Linux x86_64 and macOS Apple Silicon.
+# The macOS release DMGs stay with script/pdf-viewer/release on the maintainer's
+# Mac.
 name: Build PDF viewer
 
 on:
@@ -9,6 +10,10 @@ on:
     branches:
       - pdf-viewer
   workflow_dispatch:
+
+concurrency:
+  group: build-pdf-viewer-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,6 +39,8 @@ jobs:
         run: script/pdf-viewer/fetch-pdfium x86_64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Test the PDF viewer
         run: cargo test --package pdf_viewer --package kkpdf-zed
@@ -59,4 +66,38 @@ jobs:
         with:
           name: zed-pdf-viewer-linux-x86_64
           path: zed-pdf-viewer-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Zed with PDF viewer (macOS, Apple Silicon)
+    runs-on: macos-14
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Pdfium
+        run: script/pdf-viewer/fetch-pdfium aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Test the PDF viewer
+        run: cargo test --package pdf_viewer --package kkpdf-zed
+
+      - name: Build Zed
+        run: cargo build --release --package zed --bin zed
+
+      - name: Bundle with Pdfium
+        run: |
+          mkdir -p dist/lib
+          cp target/release/zed dist/zed
+          cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.dylib" dist/lib/
+          cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" dist/lib/ 2>/dev/null || true
+          tar --create --gzip --file zed-pdf-viewer-macos-arm64.tar.gz --directory dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-pdf-viewer-macos-arm64
+          path: zed-pdf-viewer-macos-arm64.tar.gz
           if-no-files-found: error
