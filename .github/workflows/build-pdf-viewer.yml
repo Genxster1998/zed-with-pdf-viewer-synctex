@@ -72,6 +72,11 @@ jobs:
     name: Zed with PDF viewer (macOS, Apple Silicon)
     runs-on: macos-latest
     timeout-minutes: 180
+    env:
+      # The workspace release profile keeps limited debuginfo; artifacts don't
+      # need it, and dropping it shrinks the binary and speeds up linking.
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
 
@@ -88,13 +93,53 @@ jobs:
       - name: Build Zed
         run: cargo build --release --package zed --bin zed
 
-      - name: Bundle with Pdfium
+      - name: Package as "Zed Dev.app" with Pdfium
         run: |
-          mkdir -p dist/lib
-          cp target/release/zed dist/zed
-          cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.dylib" dist/lib/
-          cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" dist/lib/ 2>/dev/null || true
-          tar --create --gzip --file zed-pdf-viewer-macos-arm64.tar.gz --directory dist .
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zed/Cargo.toml)"
+          app="Zed Dev.app"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Frameworks" "${app}/Contents/Resources"
+          cp target/release/zed "${app}/Contents/MacOS/zed"
+          cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.dylib" "${app}/Contents/Frameworks/"
+          cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" "${app}/Contents/Frameworks/" 2>/dev/null || true
+          iconset="$(mktemp -d)/AppIcon.iconset"
+          mkdir -p "${iconset}"
+          for size in 16 32 64 128 256 512; do
+            sips -z "$size" "$size" crates/zed/resources/app-icon-dev.png --out "${iconset}/icon_${size}x${size}.png" >/dev/null
+            sips -z $((size * 2)) $((size * 2)) crates/zed/resources/app-icon-dev.png --out "${iconset}/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${iconset}" -o "${app}/Contents/Resources/AppIcon.icns"
+          cat > "${app}/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Zed Dev</string>
+            <key>CFBundleExecutable</key><string>zed</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIdentifier</key><string>io.github.homoy.zed-with-pdf-viewer-synctex</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Zed Dev</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>LSMinimumSystemVersion</key><string>10.15.7</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>io.github.homoy.zed-with-pdf-viewer-synctex</string>
+                <key>CFBundleURLSchemes</key>
+                <array><string>zed</string></array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "${app}/Contents/Info.plist"
+          tar --create --gzip --file zed-pdf-viewer-macos-arm64.tar.gz "${app}"
 
       - uses: actions/upload-artifact@v4
         with:
