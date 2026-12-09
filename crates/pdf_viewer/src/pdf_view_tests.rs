@@ -93,6 +93,154 @@ fn draw_until_rendered(view: &Entity<PdfView>, cx: &mut VisualTestContext) {
     panic!("tiles never finished rendering");
 }
 
+struct EditorTabBarAction;
+
+impl gpui::EventEmitter<workspace::ToolbarItemEvent> for EditorTabBarAction {}
+
+impl gpui::Render for EditorTabBarAction {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl workspace::ToolbarItemView for EditorTabBarAction {
+    fn set_active_pane_item(
+        &mut self,
+        item: Option<&dyn workspace::ItemHandle>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> ToolbarItemLocation {
+        if item.and_then(|item| item.downcast::<Editor>()).is_some() {
+            ToolbarItemLocation::TabBar
+        } else {
+            ToolbarItemLocation::Hidden
+        }
+    }
+}
+
+#[gpui::test]
+async fn closing_original_pdf_in_a_split_keeps_the_editor_and_preview_usable(
+    cx: &mut TestAppContext,
+) {
+    if let Err(error) = kkpdf_zed::PdfWorker::global() {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    init_test(cx);
+    cx.update(|cx| {
+        workspace::register_project_item::<Editor>(cx);
+        crate::init(cx);
+    });
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(cx.executor());
+    fs.create_dir(Path::new("/root")).await.unwrap();
+    fs.insert_file("/root/doc.pdf", multi_page_pdf(2)).await;
+    fs.insert_file(
+        "/root/sidebar.md",
+        b"# Opened from the project panel".to_vec(),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new("/root")], cx).await;
+    let pdf = PathBuf::from("/root/doc.pdf");
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+    let (source_pane, editor, original) = workspace.update_in(cx, |workspace, window, cx| {
+        let source_pane = workspace.active_pane().clone();
+        source_pane
+            .read(cx)
+            .toolbar()
+            .clone()
+            .update(cx, |toolbar, cx| {
+                let quick_action = cx.new(|_| EditorTabBarAction);
+                toolbar.add_item(quick_action, window, cx);
+            });
+        let editor = cx.new(|cx| Editor::single_line(window, cx));
+        workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        let path = workspace
+            .project()
+            .read(cx)
+            .find_project_path(&pdf, cx)
+            .unwrap();
+        let original = workspace.open_path(path, Some(source_pane.downgrade()), true, window, cx);
+        (source_pane, editor, original)
+    });
+    let original = original.await.unwrap().downcast::<PdfView>().unwrap();
+    let original_id = original.entity_id();
+    let released_original = original.downgrade();
+    drop(original);
+    let right_pane = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.split_and_clone(
+                source_pane.clone(),
+                workspace::SplitDirection::Right,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("PDF should split into a second pane");
+    let preview = right_pane.read_with(cx, |pane, _| {
+        pane.items_of_type::<PdfView>().next().expect("a split PDF")
+    });
+    source_pane
+        .update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(original_id, workspace::SaveIntent::Skip, window, cx)
+        })
+        .await
+        .unwrap();
+    draw_until_rendered(&preview, cx);
+    assert!(released_original.upgrade().is_none());
+    assert!(cx.read(|cx| !preview.read(cx).tiles.tiles.is_empty()));
+    assert_eq!(
+        source_pane.read_with(cx, |pane, _| pane.active_item().unwrap().item_id()),
+        editor.entity_id(),
+    );
+
+    let shown = workspace
+        .update_in(cx, |workspace, window, cx| {
+            crate::open_pdf_on_right(workspace, pdf.clone(), source_pane.clone(), window, cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(shown, preview);
+
+    right_pane
+        .update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(preview.entity_id(), workspace::SaveIntent::Skip, window, cx)
+        })
+        .await
+        .unwrap();
+    let reopened = workspace
+        .update_in(cx, |workspace, window, cx| {
+            crate::open_pdf_on_right(workspace, pdf, source_pane.clone(), window, cx)
+        })
+        .await
+        .unwrap();
+    draw_until_rendered(&reopened, cx);
+    assert_ne!(reopened, preview);
+    assert_eq!(
+        source_pane.read_with(cx, |pane, _| pane.active_item().unwrap().item_id()),
+        editor.entity_id(),
+    );
+    let opened_from_project = workspace
+        .update_in(cx, |workspace, window, cx| {
+            let path = workspace
+                .project()
+                .read(cx)
+                .find_project_path("/root/sidebar.md", cx)
+                .unwrap();
+            workspace.open_path_preview(path, None, true, true, true, window, cx)
+        })
+        .await
+        .unwrap();
+    assert!(opened_from_project.downcast::<Editor>().is_some());
+    draw(cx);
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.panes().len()),
+        2
+    );
+}
+
 #[gpui::test]
 async fn opens_a_pdf_opened_on_its_own(cx: &mut TestAppContext) {
     if let Err(error) = kkpdf_zed::PdfWorker::global() {
