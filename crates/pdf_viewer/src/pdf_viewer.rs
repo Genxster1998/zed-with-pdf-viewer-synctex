@@ -16,7 +16,7 @@ use gpui::{App, KeyBinding};
 pub use layout::ZoomMode;
 pub use pdf_item::{PdfItem, PdfItemEvent};
 pub use pdf_view::*;
-pub use synctex::{ShowInPdf, forward_search};
+pub use synctex::{ShowInPdf, forward_search, open_pdf_on_right};
 pub use toolbar::PdfViewToolbarControls;
 
 /// Key context of the pages and their toolbar, which most of the viewer's keys belong to.

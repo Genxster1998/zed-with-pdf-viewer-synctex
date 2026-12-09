@@ -20,13 +20,14 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use editor::{Editor, EditorEvent};
 use gpui::{
-    App, AppContext as _, Context, EntityId, Subscription, Task, TaskExt as _, Window, actions,
+    App, AppContext as _, Context, Entity, EntityId, Subscription, Task, TaskExt as _, Window,
+    actions,
 };
 use language::Point;
 use project::Project;
 use remote::{Interactive, RemoteClient};
 use util::ResultExt as _;
-use workspace::{OpenOptions, OpenVisible, Toast, Workspace, notifications::NotificationId};
+use workspace::{OpenOptions, OpenVisible, Pane, Toast, Workspace, notifications::NotificationId};
 
 use crate::{pdf_item::LocalPdfVersion, pdf_view::PdfView};
 
@@ -653,7 +654,7 @@ pub(crate) fn show_in_pdf(
     else {
         return;
     };
-    let search = forward_search(workspace, source, row, None, window, cx);
+    let search = forward_search(workspace, source, row, None, false, window, cx);
     cx.spawn_in(window, async move |workspace, cx| {
         if let Err(error) = search.await {
             workspace.update_in(cx, |workspace, _, cx| {
@@ -671,9 +672,23 @@ pub fn forward_search(
     source: PathBuf,
     row: u32,
     pdf: Option<PathBuf>,
+    open_on_right: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Task<Result<()>> {
+    let source_pane = open_on_right.then(|| {
+        let active_pane = workspace.active_pane();
+        let source_path = workspace.project().read(cx).find_project_path(&source, cx);
+        std::iter::once(active_pane)
+            .chain(workspace.panes().iter().filter(|pane| *pane != active_pane))
+            .find(|pane| {
+                source_path
+                    .as_ref()
+                    .is_some_and(|path| pane.read(cx).item_for_path(path.clone(), cx).is_some())
+            })
+            .unwrap_or(active_pane)
+            .downgrade()
+    });
     // PDFs shown in a pane come first, then the other open ones.
     let mut open_pdfs = Vec::new();
     for active in [true, false] {
@@ -801,7 +816,17 @@ pub fn forward_search(
         }
         let version = build.map(|build| build.pdf);
         let reveal = workspace.update_in(cx, |workspace, window, cx| {
-            reveal_in_pdf(workspace, pdf, boxes, version, window, cx)
+            if let Some(source_pane) = source_pane.and_then(|pane| pane.upgrade()) {
+                let open = open_pdf_on_right(workspace, pdf, source_pane, window, cx);
+                cx.spawn(async move |_, cx| {
+                    let view = open.await?;
+                    let reveal =
+                        view.update(cx, |view, cx| view.reveal_synctex_boxes(boxes, version, cx));
+                    reveal.await
+                })
+            } else {
+                reveal_in_pdf(workspace, pdf, boxes, version, window, cx)
+            }
         })?;
         reveal.await?;
         if stale {
@@ -816,6 +841,68 @@ pub fn forward_search(
             })?;
         }
         Ok(())
+    })
+}
+
+pub fn open_pdf_on_right(
+    workspace: &mut Workspace,
+    pdf: PathBuf,
+    source_pane: Entity<Pane>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Result<Entity<PdfView>>> {
+    let path = Workspace::project_path_for_path(workspace.project().clone(), &pdf, false, cx);
+    let source_pane = source_pane.downgrade();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let (_, path) = path.await?;
+        let open = workspace.update_in(cx, |workspace, window, cx| {
+            let source_pane = source_pane
+                .upgrade()
+                .filter(|pane| workspace.panes().contains(pane))
+                .context("The source pane was closed")?;
+            let destination = workspace.adjacent_pane_of(&source_pane, window, cx);
+            let already_open = std::iter::once(&destination)
+                .chain(
+                    workspace
+                        .panes()
+                        .iter()
+                        .filter(|pane| *pane != &destination),
+                )
+                .find_map(|pane| {
+                    let view = pane
+                        .read(cx)
+                        .items_of_type::<PdfView>()
+                        .find(|view| view.read(cx).path_on_host(cx) == pdf)?;
+                    Some((pane.clone(), view))
+                });
+            if let Some((pane, view)) = already_open {
+                if pane != destination {
+                    let index = destination.read(cx).items_len();
+                    workspace::move_item(
+                        &pane,
+                        &destination,
+                        view.entity_id(),
+                        index,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                destination.update(cx, |pane, cx| {
+                    if let Some(index) = pane.index_for_item(&view) {
+                        pane.activate_item(index, false, false, window, cx);
+                    }
+                });
+                return Ok::<_, anyhow::Error>(Task::ready(Ok(view)));
+            }
+            let open = workspace.open_path(path, Some(destination.downgrade()), false, window, cx);
+            Ok(cx.spawn(async move |_, _| {
+                open.await?
+                    .downcast::<PdfView>()
+                    .context("Couldn't open the PDF viewer")
+            }))
+        })??;
+        open.await
     })
 }
 

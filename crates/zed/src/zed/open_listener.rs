@@ -600,6 +600,7 @@ pub async fn handle_cli_request(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) {
+    let open_on_right = matches!(request, CliRequest::ForwardSearchRight { .. });
     match request {
         CliRequest::Open {
             urls,
@@ -694,7 +695,8 @@ pub async fn handle_cli_request(
             // resolve_open_behavior
             debug_panic!("unexpected SetOpenBehavior message");
         }
-        CliRequest::ForwardSearch { source, row, pdf } => {
+        CliRequest::ForwardSearch { source, row, pdf }
+        | CliRequest::ForwardSearchRight { source, row, pdf } => {
             let result = async {
                 let paths = std::slice::from_ref(&source);
                 let options = OpenOptions::default();
@@ -726,7 +728,15 @@ pub async fn handle_cli_request(
                             multi_workspace.activate(workspace.clone(), None, window, cx);
                         }
                         workspace.update(cx, |workspace, cx| {
-                            pdf_viewer::forward_search(workspace, source, row, pdf, window, cx)
+                            pdf_viewer::forward_search(
+                                workspace,
+                                source,
+                                row,
+                                pdf,
+                                open_on_right,
+                                window,
+                                cx,
+                            )
                         })
                     })?
                     .await

@@ -30,9 +30,11 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `Cargo.lock` | Regenerated; kept in its own commit (see MAINTAINING.md). |
 | `crates/zed/Cargo.toml` | Dependency on `pdf_viewer`; `pdf_viewer/test-support` in the `visual-tests` feature. |
 | `crates/zed/src/main.rs` | Registers the PDF viewer, matches a SyncTeX CLI startup request to a restored workspace, and enables the Linux CLI listener on the dev channel. |
-| `crates/zed/src/zed/open_listener.rs` | Routes the CLI's `ForwardSearch` request to the PDF viewer in a matching local workspace and uses the fork's Linux CLI socket. |
-| `crates/cli/src/{cli,main}.rs` | Adds the SyncTeX IPC request, parses `--forward-search FILE:LINE [--pdf PDF]`, and addresses the fork's Linux CLI socket. |
-| `crates/zed/src/zed.rs` | Adds `PdfViewToolbarControls` to every pane toolbar, right after the image viewer's toolbar. |
+| `crates/zed/src/zed/open_listener.rs` | Routes both CLI forward-search requests to the PDF viewer in a matching local workspace and uses the fork's Linux CLI socket. |
+| `crates/cli/src/{cli,main}.rs` | Defines the SyncTeX IPC requests, parses `--forward-search FILE:LINE [--pdf PDF] [--right]`, and addresses the fork's Linux CLI socket. |
+| `crates/zed/src/zed.rs`, `crates/zed/src/zed/{latex,latex_outline,quick_action_bar}.rs`, `crates/zed/src/zed/latex_outline/parser.rs`, `crates/zed/src/zed/quick_action_bar/preview.rs` | Wires PDF toolbar controls, editor quick-action placement, LaTeX build and preview buttons, and the LaTeX outline panel. |
+| `crates/workspace/src/{pane,toolbar,dock,workspace}.rs`, `assets/settings/default.json` | Adds a tab-bar location for toolbar items and the status-bar dock toggle. Defaults to hiding breadcrumbs. |
+| `crates/tasks_ui/src/tasks_ui.rs` | Lets the LaTeX build button run one chosen recipe with the root file's task context. |
 | `crates/zed/src/visual_test_runner.rs` | `pdf_viewer::init`, writes `sample.pdf` into the test project, and `run_pdf_viewer_visual_tests`, selected with `VISUAL_TEST_ONLY=pdf_viewer`. |
 | `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block and binding search and outline actions, followed by a `"context": "PdfSearchBar"` block binding Enter, Shift-Enter and Escape, and an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
 | `crates/remote/src/transport.rs` | `remote_server_release`: with `ZED_REMOTE_SERVER_RELEASE_CHANNEL` set at build time, install the official server of that channel, named after the upstream version only. See "Remote development" in MAINTAINING.md. |
@@ -205,7 +207,7 @@ Both directions use the PDF-point coordinates of `PageAnchor`, which are also Sy
   It takes the cursor line of the active editor and tries, in order, PDFs open in a pane, the PDF named after the source file, and PDFs with SyncTeX data in the source's directory and its parents up to the worktree root (newest first), so section files included from a main document work.
   The first PDF with a match is brought to the front of its pane, or opened beside the editor, without taking focus; `PdfView::reveal_boxes` scrolls the first box a third of the way down unless it is already visible and highlights the boxes for two seconds.
 - `pdf_viewer::ToggleFollowCursor` subscribes to cursor changes in the workspace's active LaTeX editor. It debounces changes to the source line and reveals matching boxes in visible PDF tabs.
-- The CLI's `--forward-search` uses the same lookup as `ShowInPdf`. An explicit `--pdf` uses the build output supplied by texlab.
+- The CLI's `--forward-search` uses the same lookup as `ShowInPdf`. An explicit `--pdf` uses the build output supplied by texlab. With `--right`, the app uses the split immediately to the right of the source pane and moves an existing PDF tab there if needed.
 - PDF to source: Cmd-click (Ctrl-click on Linux and Windows) on a page runs `synctex edit` for that point and opens the line in a pane that already shows the file, or else in a pane other than the PDF's.
   `PdfView` keeps a weak handle to its workspace from `Item::added_to_workspace` for this.
 

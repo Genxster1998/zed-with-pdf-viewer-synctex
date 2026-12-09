@@ -41,7 +41,7 @@ To use another key, bind `pdf_viewer::ShowInPdf` in your keymap (`zed: open keym
 
 ### Forward search from texlab
 
-The fork's CLI accepts `zed --forward-search "chapter.tex:42"`. Pass `--pdf "build/book.pdf"` to select a specific output file. Paths refer to files on the machine running the CLI, and line numbers start at 1.
+The fork's CLI accepts `zed --forward-search "chapter.tex:42"`. Pass `--pdf "build/book.pdf"` to select a specific output file. Pass `--right` to reuse or create a split immediately to the right of the source pane. Paths refer to files on the machine running the CLI, and line numbers start at 1.
 
 Merge this into your Zed settings to use the built-in viewer for texlab forward search.
 
@@ -53,7 +53,7 @@ Merge this into your Zed settings to use the built-in viewer for texlab forward 
         "texlab": {
           "forwardSearch": {
             "executable": "/absolute/path/to/the/fork/cli",
-            "args": ["--forward-search", "%f:%l", "--pdf", "%p"]
+            "args": ["--forward-search", "%f:%l", "--pdf", "%p", "--right"]
           }
         }
       }
@@ -63,6 +63,14 @@ Merge this into your Zed settings to use the built-in viewer for texlab forward 
 ```
 
 Use the fork's `zed` CLI if it is on your PATH. The CI artifacts include `zed-cli` beside the Linux app binary and `Zed Dev.app/Contents/MacOS/cli` on macOS. The LaTeX extension honors explicit forward-search settings. To have texlab build on save and jump after each successful build, set both `build.onSave` and `build.forwardSearchAfter` to `true` in the same `texlab` object. [LaTeX extension preview settings](https://github.com/rzukic/zed-latex/wiki/Preview) · [texlab configuration](https://github.com/latex-lsp/texlab/wiki/Configuration)
+
+### Editor controls
+
+- Quick actions are next to the pane buttons, under **Quick Actions** in narrow panes. The idle editor toolbar is hidden by default. Set `"toolbar": { "breadcrumbs": true }` to show breadcrumbs.
+- The Markdown preview button opens to the right. Alt-click opens the preview as a tab in the same pane.
+- In a `.tex` editor, **Build LaTeX** runs a named recipe tagged `latex-build`. Install the LaTeX extension or define one in the project's tasks. **Preview PDF** opens the compiled PDF next to the editor. It looks for the PDF beside the root file. Use texlab forward search for custom output paths.
+- **LaTeX Outline** in the left dock shows section headings across literal `\input`, `\include`, and `\subfile` paths. Open the root document or put a directive like `% !TeX root = ../main.tex` at the top of a chapter file. Click a heading to edit its source.
+- **Hide All Docks** in the status bar hides the docks. Click it again to restore the previous layout.
 
 ## Features of the PDF viewer
 

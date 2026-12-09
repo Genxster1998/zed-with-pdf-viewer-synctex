@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context as _;
 use collections::HashMap;
 use editor::{Editor, MultiBufferOffset, ToPoint as _};
-use gpui::{App, AppContext as _, Context, Entity, Task, TaskExt, Window};
+use gpui::{App, AppContext as _, Context, Entity, PromptLevel, Task, TaskExt, Window};
 use project::{Location, TaskContexts, TaskSourceKind, Worktree};
 use task::{
     RevealTarget, SpawnInTerminal, TaskContext, TaskId, TaskTemplate, TaskVariables, VariableName,
@@ -363,6 +363,91 @@ where
                 .ok();
         }
 
+        Ok(())
+    })
+}
+
+pub fn choose_file_task(
+    workspace: &Workspace,
+    buffer: Entity<language::Buffer>,
+    tag: &'static str,
+    title: &'static str,
+    window: &Window,
+    cx: &Context<Workspace>,
+) -> Task<anyhow::Result<()>> {
+    let task_store = workspace.project().read(cx).task_store().clone();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let (tasks, context) = cx.update(|_, cx| {
+            let inventory = task_store
+                .read(cx)
+                .task_inventory()
+                .context("Tasks are unavailable")?;
+            let snapshot = buffer.read(cx);
+            let worktree = snapshot.file().map(|file| file.worktree_id(cx));
+            let tasks = inventory.read(cx).list_tasks(
+                Some(buffer.clone()),
+                snapshot.language().cloned(),
+                worktree,
+                cx,
+            );
+            let anchor = snapshot.anchor_before(0);
+            let context = task_store.update(cx, |task_store, cx| {
+                task_store.task_context_for_location(
+                    TaskVariables::default(),
+                    Location {
+                        buffer,
+                        range: anchor..anchor,
+                    },
+                    cx,
+                )
+            });
+            anyhow::Ok((tasks, context))
+        })??;
+        let tasks = tasks.await;
+        let context = context
+            .await?
+            .context("Could not resolve the build task context")?;
+        let mut labels = collections::HashSet::default();
+        let tasks = tasks
+            .into_iter()
+            .filter(|(_, template)| template.tags.iter().any(|task_tag| task_tag == tag))
+            .filter_map(|(source, template)| {
+                let task = template.resolve_task(&source.to_id_base(), &context)?;
+                labels.insert(template.label).then_some((source, task))
+            })
+            .collect::<Vec<_>>();
+        anyhow::ensure!(!tasks.is_empty(), "No runnable task tagged {tag}");
+        let selection = if tasks.len() == 1 {
+            0
+        } else {
+            let mut choices = tasks
+                .iter()
+                .map(|(_, task)| task.original_task().label.as_str())
+                .collect::<Vec<_>>();
+            choices.push("Cancel");
+            let Ok(selection) = cx
+                .update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Info,
+                        title,
+                        Some("Choose a build recipe"),
+                        &choices,
+                        cx,
+                    )
+                })?
+                .await
+            else {
+                return Ok(());
+            };
+            selection
+        };
+        if let Some((source, task)) = tasks.into_iter().nth(selection) {
+            workspace.update_in(cx, |workspace, window, cx| {
+                if workspace.can_schedule_tasks(cx) {
+                    workspace.schedule_resolved_task(source, task, false, window, cx);
+                }
+            })?;
+        }
         Ok(())
     })
 }
