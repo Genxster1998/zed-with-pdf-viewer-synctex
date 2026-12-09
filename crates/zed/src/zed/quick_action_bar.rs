@@ -28,7 +28,8 @@ use ui::{
 use vim_mode_setting::{HelixModeSetting, VimModeSetting};
 use workspace::item::ItemBufferKind;
 use workspace::{
-    ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
+    TabBarSettings, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
+    item::ItemHandle,
 };
 use zed_actions::{agent::AddSelectionToThread, assistant::InlineAssist, outline::ToggleOutline};
 
@@ -39,7 +40,7 @@ pub struct QuickActionBar {
     _ai_settings_subscription: Subscription,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
-    show: bool,
+    location: ToolbarItemLocation,
     toggle_selections_handle: PopoverMenuHandle<ContextMenu>,
     toggle_settings_handle: PopoverMenuHandle<ContextMenu>,
     workspace: WeakEntity<Workspace>,
@@ -70,7 +71,7 @@ impl QuickActionBar {
             _ai_settings_subscription: ai_settings_subscription,
             active_item: None,
             buffer_search_bar,
-            show: true,
+            location: ToolbarItemLocation::Hidden,
             toggle_selections_handle: Default::default(),
             toggle_settings_handle: Default::default(),
             workspace: workspace.weak_handle(),
@@ -88,20 +89,21 @@ impl QuickActionBar {
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
-        let new_show = EditorSettings::get_global(cx).toolbar.quick_actions;
-        if new_show != self.show {
-            self.show = new_show;
-            cx.emit(ToolbarItemEvent::ChangeLocation(
-                self.get_toolbar_item_location(),
-            ));
+        let location = self.get_toolbar_item_location(cx);
+        if location != self.location {
+            self.location = location;
+            cx.emit(ToolbarItemEvent::ChangeLocation(location));
         }
     }
 
-    fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
-            ToolbarItemLocation::PrimaryRight
-        } else {
+    fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
+        let tab_bar = TabBarSettings::get_global(cx);
+        if !EditorSettings::get_global(cx).toolbar.quick_actions || self.active_editor().is_none() {
             ToolbarItemLocation::Hidden
+        } else if tab_bar.show && tab_bar.show_tab_bar_buttons {
+            ToolbarItemLocation::TabBar
+        } else {
+            ToolbarItemLocation::PrimaryRight
         }
     }
 }
@@ -707,6 +709,7 @@ impl Render for QuickActionBar {
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
             .children(self.render_repl_menu(cx))
+            .children(self.render_latex_buttons(cx))
             .children(self.render_preview_button(cx))
             .children(search_button)
             .when(
@@ -818,6 +821,7 @@ impl ToolbarItemView for QuickActionBar {
                     }));
             }
         }
-        self.get_toolbar_item_location()
+        self.location = self.get_toolbar_item_location(cx);
+        self.location
     }
 }

@@ -79,6 +79,11 @@ pub enum CliRequest {
         row: u32,
         pdf: Option<PathBuf>,
     },
+    ForwardSearchRight {
+        source: PathBuf,
+        row: u32,
+        pdf: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

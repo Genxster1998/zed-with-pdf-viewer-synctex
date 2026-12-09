@@ -6,6 +6,7 @@ use tabular_data_preview::TabularDataPreviewPane;
 use ui::{Tooltip, prelude::*, text_for_keystroke};
 
 use super::QuickActionBar;
+use crate::zed::latex;
 
 enum PreviewTarget {
     Markdown(Entity<Editor>),
@@ -14,6 +15,46 @@ enum PreviewTarget {
 }
 
 impl QuickActionBar {
+    pub(super) fn render_latex_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let item = self.active_item.as_deref()?;
+        let source = latex::source_path(item, cx)?;
+        let item_id = item.item_id();
+        let buttons = [
+            (true, "build-latex", IconName::PlayOutlined, "Build LaTeX"),
+            (
+                false,
+                "preview-latex",
+                IconName::Eye,
+                "Preview PDF to the Right",
+            ),
+        ]
+        .map(|(build, id, icon, label)| {
+            let workspace = self.workspace.clone();
+            let source = source.clone();
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .tooltip(Tooltip::text(label))
+                .on_click(move |_, window, cx| {
+                    if let Some(workspace) = workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            if let Some(pane) = workspace.pane_for_item_id(item_id) {
+                                latex::build_or_preview(
+                                    workspace,
+                                    source.clone(),
+                                    pane,
+                                    build,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                })
+        });
+        Some(h_flex().children(buttons).into_any_element())
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and
@@ -37,11 +78,12 @@ impl QuickActionBar {
             return None;
         };
 
+        let opens_in_split = matches!(&preview_target, PreviewTarget::Markdown(_));
         let (button_id, tooltip_text, open_action_for_tooltip) = match &preview_target {
             PreviewTarget::Markdown(_) => (
                 "toggle-markdown-preview",
-                "Preview Markdown",
-                &markdown_preview::OpenPreview as &dyn gpui::Action,
+                "Preview Markdown to the Right",
+                &markdown_preview::OpenPreviewToTheSide as &dyn gpui::Action,
             ),
             PreviewTarget::Svg(_) => (
                 "toggle-svg-preview",
@@ -69,8 +111,13 @@ impl QuickActionBar {
                     tooltip_text,
                     Some(open_action_for_tooltip),
                     format!(
-                        "{} to open in a split",
-                        text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx)
+                        "{} to open {}",
+                        text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx),
+                        if opens_in_split {
+                            "in this pane"
+                        } else {
+                            "in a split"
+                        },
                     ),
                     cx,
                 )
@@ -86,7 +133,7 @@ impl QuickActionBar {
                         let Some(pane) = workspace.pane_for(active_item.as_ref()) else {
                             return;
                         };
-                        let open_to_the_side = window.modifiers().alt;
+                        let open_to_the_side = opens_in_split != window.modifiers().alt;
                         match &preview_target {
                             PreviewTarget::Markdown(editor) => {
                                 let editor = editor.clone();

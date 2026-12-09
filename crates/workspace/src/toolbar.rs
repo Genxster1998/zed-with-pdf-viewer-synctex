@@ -56,6 +56,7 @@ trait ToolbarItemViewHandle: Send {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ToolbarItemLocation {
     Hidden,
+    TabBar,
     PrimaryLeft,
     PrimaryRight,
     Secondary,
@@ -69,9 +70,20 @@ pub struct Toolbar {
 
 impl Toolbar {
     fn has_any_visible_items(&self) -> bool {
-        self.items
-            .iter()
-            .any(|(_item, location)| *location != ToolbarItemLocation::Hidden)
+        self.items.iter().any(|(_item, location)| {
+            matches!(
+                location,
+                ToolbarItemLocation::PrimaryLeft
+                    | ToolbarItemLocation::PrimaryRight
+                    | ToolbarItemLocation::Secondary
+            )
+        })
+    }
+
+    pub(crate) fn tab_bar_items(&self) -> impl Iterator<Item = AnyView> + '_ {
+        self.items.iter().filter_map(|(item, location)| {
+            (*location == ToolbarItemLocation::TabBar).then(|| item.to_any())
+        })
     }
 
     fn left_items(&self) -> impl Iterator<Item = &dyn ToolbarItemViewHandle> {

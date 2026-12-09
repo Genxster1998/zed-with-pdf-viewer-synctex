@@ -557,12 +557,14 @@ impl Pane {
             None
         };
 
+        let toolbar = cx.new(|_| Toolbar::new());
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, Pane::focus_in),
             cx.on_focus_in(&focus_handle, window, Pane::focus_in),
             cx.on_focus_out(&focus_handle, window, Pane::focus_out),
             cx.observe_global_in::<SettingsStore>(window, Self::settings_changed),
             cx.subscribe(&project, Self::project_events),
+            cx.observe(&toolbar, |_, _, cx| cx.notify()),
         ];
 
         let handle = cx.entity().downgrade();
@@ -592,7 +594,7 @@ impl Pane {
                 next_timestamp,
                 preview_item_id: None,
             }))),
-            toolbar: cx.new(|_| Toolbar::new()),
+            toolbar,
             tab_bar_scroll_handle: ScrollHandle::new(),
             suppress_scroll: false,
             drag_split_direction: None,
@@ -4320,8 +4322,35 @@ fn default_render_tab_bar_buttons(
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
+    let toolbar_items = pane.toolbar.read(cx).tab_bar_items().collect::<Vec<_>>();
+    let tab_actions = (!toolbar_items.is_empty()).then(|| {
+        let pane_width = pane
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).bounding_box_for_pane(&cx.entity()))
+            .map_or_else(|| window.viewport_size().width, |bounds| bounds.size.width);
+        if pane_width >= window.rem_size() * 28. {
+            h_flex().children(toolbar_items).into_any_element()
+        } else {
+            PopoverMenu::new("tab-bar-quick-actions")
+                .anchor(Anchor::TopRight)
+                .trigger_with_tooltip(
+                    IconButton::new("quick-actions", IconName::Ellipsis).icon_size(IconSize::Small),
+                    Tooltip::text("Quick Actions"),
+                )
+                .menu(move |window, cx| {
+                    let toolbar_items = toolbar_items.clone();
+                    Some(ContextMenu::build(window, cx, |menu, _, _| {
+                        menu.custom_row(move |_, _| {
+                            h_flex().children(toolbar_items.clone()).into_any_element()
+                        })
+                    }))
+                })
+                .into_any_element()
+        }
+    });
     if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
-        return (None, None);
+        return (None, tab_actions);
     }
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
@@ -4333,6 +4362,7 @@ fn default_render_tab_bar_buttons(
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
+        .children(tab_actions)
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(

@@ -138,6 +138,9 @@ struct Args {
     /// Use this compiled PDF for --forward-search.
     #[arg(long, value_name = "PDF", requires = "forward_search", value_hint = clap::ValueHint::FilePath)]
     pdf: Option<PathBuf>,
+    /// Put the forward-search PDF in the pane immediately to the right of the source.
+    #[arg(long, requires = "forward_search")]
+    right: bool,
     /// Open the project in a dev container.
     ///
     /// Automatically triggers "Reopen in Dev Container" if a `.devcontainer/`
@@ -165,7 +168,11 @@ struct Args {
     askpass: Option<String>,
 }
 
-fn forward_search_request(location: &str, pdf: Option<&Path>) -> anyhow::Result<CliRequest> {
+fn forward_search_request(
+    location: &str,
+    pdf: Option<&Path>,
+    right: bool,
+) -> anyhow::Result<CliRequest> {
     let (source, line) = location
         .rsplit_once(':')
         .filter(|(source, _)| !source.is_empty())
@@ -184,7 +191,11 @@ fn forward_search_request(location: &str, pdf: Option<&Path>) -> anyhow::Result<
                 .with_context(|| format!("opening SyncTeX PDF {pdf:?}"))
         })
         .transpose()?;
-    Ok(CliRequest::ForwardSearch { source, row, pdf })
+    Ok(if right {
+        CliRequest::ForwardSearchRight { source, row, pdf }
+    } else {
+        CliRequest::ForwardSearch { source, row, pdf }
+    })
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -342,6 +353,7 @@ mod tests {
         let request = forward_search_request(
             args.forward_search.as_deref().context("missing location")?,
             args.pdf.as_deref(),
+            args.right,
         )?;
         assert!(matches!(
             request,
@@ -351,8 +363,13 @@ mod tests {
                 pdf: Some(actual_pdf),
             } if actual_source == source.canonicalize()? && actual_pdf == pdf.canonicalize()?
         ));
-        assert!(forward_search_request(&format!("{}:0", source.display()), None).is_err());
+        assert!(matches!(
+            forward_search_request(&location, Some(&pdf), true)?,
+            CliRequest::ForwardSearchRight { row: 41, .. }
+        ));
+        assert!(forward_search_request(&format!("{}:0", source.display()), None, false).is_err());
         assert!(Args::try_parse_from(["zed", "--pdf", "book.pdf"]).is_err());
+        assert!(Args::try_parse_from(["zed", "--right"]).is_err());
         Ok(())
     }
 
@@ -604,7 +621,7 @@ fn run() -> Result<()> {
     let forward_search = args
         .forward_search
         .as_deref()
-        .map(|location| forward_search_request(location, args.pdf.as_deref()))
+        .map(|location| forward_search_request(location, args.pdf.as_deref(), args.right))
         .transpose()?;
 
     let (server, server_name) =

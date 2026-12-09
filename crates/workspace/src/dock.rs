@@ -24,6 +24,55 @@ use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
 
+pub(crate) struct ToggleDocksButton {
+    docks: [Entity<Dock>; 3],
+}
+
+impl ToggleDocksButton {
+    pub(crate) fn new(docks: [Entity<Dock>; 3], cx: &mut Context<Self>) -> Self {
+        for dock in &docks {
+            cx.observe(dock, |_, _, cx| cx.notify()).detach();
+        }
+        Self { docks }
+    }
+}
+
+impl Render for ToggleDocksButton {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.docks.iter().any(|dock| dock.read(cx).is_open());
+        IconButton::new("toggle-all-docks", IconName::ThreadsSidebarRightClosed)
+            .icon_size(IconSize::Small)
+            .tab_index(0isize)
+            .toggle_state(open)
+            .tooltip(move |_, cx| {
+                Tooltip::for_action(
+                    if open {
+                        "Hide All Docks"
+                    } else {
+                        "Restore Docks"
+                    },
+                    &crate::ToggleAllDocks,
+                    cx,
+                )
+            })
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::ToggleAllDocks), cx))
+    }
+}
+
+impl StatusItemView for ToggleDocksButton {
+    fn set_active_pane_item(
+        &mut self,
+        _: Option<&dyn crate::ItemHandle>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        None
+    }
+}
+
 pub enum PanelEvent {
     ZoomIn,
     ZoomOut,

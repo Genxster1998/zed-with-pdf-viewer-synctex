@@ -1173,7 +1173,9 @@ impl RequestedPaths {
     }
 
     fn of_cli_request(request: &cli::CliRequest, cx: &App) -> Option<Self> {
-        if let cli::CliRequest::ForwardSearch { source, .. } = request {
+        if let cli::CliRequest::ForwardSearch { source, .. }
+        | cli::CliRequest::ForwardSearchRight { source, .. } = request
+        {
             return Some(Self {
                 paths: vec![source.to_string_lossy().into_owned()],
                 reuses_windows: true,

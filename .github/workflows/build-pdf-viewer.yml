@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
       # webrtc-sys's C++ bridge doesn't compile with Ubuntu 22.04's GCC 11;
       # clang, which script/linux installs, accepts it.
       CC: clang
@@ -45,6 +47,11 @@ jobs:
       - name: Test the PDF viewer
         run: cargo test --package pdf_viewer --package kkpdf-zed --package cli
 
+      - name: Test the LaTeX outline parser
+        run: |
+          rustc --edition=2024 --test crates/zed/src/zed/latex_outline/parser.rs -o "${RUNNER_TEMP}/latex-outline-tests"
+          "${RUNNER_TEMP}/latex-outline-tests"
+
       - name: Clippy
         run: cargo clippy --package pdf_viewer --package kkpdf-zed --all-targets -- --deny warnings
 
@@ -62,6 +69,7 @@ jobs:
           cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.so" dist/lib/
           cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" dist/lib/ 2>/dev/null || true
           tar --create --gzip --file zed-pdf-viewer-linux-x86_64.tar.gz --directory dist .
+          du -h dist/zed dist/zed-cli dist/lib/libpdfium.so zed-pdf-viewer-linux-x86_64.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
