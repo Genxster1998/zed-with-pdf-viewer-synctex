@@ -10,7 +10,8 @@ use std::{
 use anyhow::Context as _;
 use editor::{
     Editor, EditorEvent, EditorSettings, RevealInFileManager,
-    actions::SelectAll as EditorSelectAll, items::entry_git_aware_label_color,
+    actions::{Copy as EditorCopy, SelectAll as EditorSelectAll},
+    items::entry_git_aware_label_color,
 };
 use file_icons::FileIcons;
 use futures::channel::oneshot;
@@ -20,8 +21,8 @@ use gpui::{
     ImageSource, InspectorElementId, InteractiveElement, IntoElement, LayoutId, ListAlignment,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     PinchEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Style, Styled,
-    Subscription, Task, WeakEntity, Window, actions, div, fill, hsla, img, list, outline, point,
-    px, size,
+    Subscription, Task, WeakEntity, Window, accesskit, actions, div, fill, hsla, img, list,
+    outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use kkpdf_zed::{
@@ -1314,38 +1315,51 @@ impl PdfView {
         })
     }
 
-    /// The selected text, or `None` when nothing is selected.
-    fn selected_text(&self) -> Option<String> {
-        let selection = self.selection?;
-        let mut text = String::new();
-        for (ordinal, page_index) in
-            (selection.start.page_index..=selection.end.page_index).enumerate()
-        {
-            let Some(PageTextsState::Loaded(chars)) = self.texts.pages.get(&page_index) else {
-                continue;
-            };
-            let from = if page_index == selection.start.page_index {
-                selection.start.char_index
-            } else {
-                0
-            };
-            // The end position is the character under the cursor, which is part
-            // of the selection.
-            let to = if page_index == selection.end.page_index {
-                selection.end.char_index + 1
-            } else {
-                chars.len()
-            };
-            if ordinal > 0 {
-                text.push('\n');
-            }
-            text.extend(
-                chars[from.min(chars.len())..to.min(chars.len())]
-                    .iter()
-                    .map(|c| c.character),
-            );
+    fn selected_characters(&self) -> impl Iterator<Item = char> + '_ {
+        self.selection.into_iter().flat_map(|selection| {
+            (selection.start.page_index..=selection.end.page_index)
+                .enumerate()
+                .filter_map(|(ordinal, page_index)| {
+                    let PageTextsState::Loaded(chars) = self.texts.pages.get(&page_index)? else {
+                        return None;
+                    };
+                    let range = self
+                        .selection_on_page(page_index, chars.len())
+                        .unwrap_or_default();
+                    Some((ordinal, &chars[range]))
+                })
+                .flat_map(|(ordinal, chars)| {
+                    (ordinal > 0)
+                        .then_some('\n')
+                        .into_iter()
+                        .chain(chars.iter().map(|character| character.character))
+                })
+        })
+    }
+
+    fn accessible_selection(&self) -> String {
+        // A screen reader can request an update on every frame. A document-wide
+        // selection must not rebuild the PDF's entire text as accessibility nodes.
+        const MAX_ACCESSIBLE_SELECTION_CHARS: usize = 16_384;
+        const MAX_ACCESSIBLE_SELECTION_LINES: usize = 256;
+        if self.selection_drag.is_some() {
+            return String::new();
         }
-        (!text.is_empty()).then_some(text)
+        let mut characters = self.selected_characters();
+        let text: String = characters
+            .by_ref()
+            .take(MAX_ACCESSIBLE_SELECTION_CHARS)
+            .collect();
+        if characters.next().is_some()
+            || text
+                .split_terminator('\n')
+                .nth(MAX_ACCESSIBLE_SELECTION_LINES)
+                .is_some()
+        {
+            String::new()
+        } else {
+            text
+        }
     }
 
     /// The selected character range on a page, if any.
@@ -1665,9 +1679,10 @@ impl PdfView {
     }
 
     fn copy_action(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.selected_text() else {
+        let text: String = self.selected_characters().collect();
+        if text.is_empty() {
             return;
-        };
+        }
         // Text is read for the pages that were on screen, so a selection reaching past them
         // has holes in it; saying so beats handing over text that is quietly incomplete.
         let whole_selection = self.selection.is_some_and(|selection| {
@@ -1832,8 +1847,8 @@ impl PdfView {
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         self.pressed_link = None;
-        self.selection_drag = None;
-        if self.drag_position.take().is_some() {
+        let selecting = self.selection_drag.take().is_some();
+        if self.drag_position.take().is_some() || selecting {
             cx.notify();
         }
     }
@@ -2787,6 +2802,7 @@ impl Render for PdfView {
             .search
             .as_ref()
             .map(|search| self.render_search_bar(search, cx));
+        let accessible_selection = window.is_a11y_active().then(|| self.accessible_selection());
 
         // The pages carry the `PdfViewer` key context and the focus, so the
         // search bar's editor is not inside it and its bindings (Space,
@@ -2830,9 +2846,57 @@ impl Render for PdfView {
                             .on_action(cx.listener(Self::toggle_dual_page_action))
                             .on_action(cx.listener(Self::reload_action))
                             .on_action(cx.listener(Self::copy_action))
+                            .on_action(cx.listener(|view, _: &EditorCopy, window, cx| {
+                                view.copy_action(&Copy, window, cx);
+                            }))
                             .on_action(cx.listener(Self::select_all_action))
+                            .on_action(cx.listener(|view, _: &EditorSelectAll, window, cx| {
+                                view.select_all_action(&SelectAll, window, cx);
+                            }))
                             .on_action(cx.listener(Self::reveal_in_file_manager))
                             .id("pdf-pages")
+                            .role(gpui::Role::Document)
+                            .aria_label("PDF document")
+                            .a11y_synthetic_children(move |builder| {
+                                let Some(text) = accessible_selection else {
+                                    return;
+                                };
+                                let mut anchor = None;
+                                let mut focus = None;
+                                // Keep a text range when empty so AccessKit can report selection changes.
+                                for (line_index, line) in text
+                                    .split_inclusive('\n')
+                                    .chain(text.is_empty().then_some(""))
+                                    .enumerate()
+                                {
+                                    let id = builder.synthetic_node_id((line_index, line));
+                                    let mut run = accesskit::Node::new(accesskit::Role::TextRun);
+                                    let lengths: Vec<_> = line
+                                        .chars()
+                                        .map(|character| character.len_utf8() as u8)
+                                        .collect();
+                                    let character_index = lengths.len();
+                                    run.set_value(line);
+                                    run.set_character_lengths(lengths);
+                                    builder.push_child(id, run);
+                                    anchor.get_or_insert(accesskit::TextPosition {
+                                        node: id,
+                                        character_index: 0,
+                                    });
+                                    focus = Some(accesskit::TextPosition {
+                                        node: id,
+                                        character_index,
+                                    });
+                                }
+                                if let (Some(anchor), Some(focus)) = (anchor, focus) {
+                                    let document = builder.parent_node();
+                                    document.set_read_only();
+                                    document.set_text_selection(accesskit::TextSelection {
+                                        anchor,
+                                        focus,
+                                    });
+                                }
+                            })
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()

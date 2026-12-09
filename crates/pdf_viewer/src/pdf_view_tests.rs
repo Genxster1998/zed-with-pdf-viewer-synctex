@@ -1047,8 +1047,7 @@ async fn selecting_text_copies_the_dragged_range(cx: &mut TestAppContext) {
         })
     };
 
-    // Dragging across the heading selects it; Ctrl-C copies it. The end point
-    // lands on the heading's last words, which are part of the selection.
+    // The end point lands on the heading's last words, which are part of the selection.
     let start = window_point(cx, 80., 85.);
     let end = window_point(cx, 320., 85.);
     cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
@@ -1064,13 +1063,15 @@ async fn selecting_text_copies_the_dragged_range(cx: &mut TestAppContext) {
     });
 
     cx.focus(&view);
-    cx.dispatch_action(Copy);
+    // macOS routes the native Edit > Copy command through the shared editor action.
+    cx.dispatch_action(editor::actions::Copy);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     let copied = copied.unwrap_or_default();
     assert!(
         copied.starts_with("Chapter") && copied.contains("Vector"),
         "copied {copied:?}"
     );
+    cx.read(|cx| assert_eq!(view.read(cx).accessible_selection(), copied));
 
     // Clicking the page without dragging clears the selection again.
     let click = window_point(cx, 80., 85.);

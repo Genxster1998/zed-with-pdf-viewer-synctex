@@ -78,8 +78,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-f", pdf_view::Search, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-shift-o", pdf_view::ToggleSidebar, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-shift-d", pdf_view::ToggleDualPage, Some(VIEW_CONTEXT)),
-        KeyBinding::new("cmd-a", pdf_view::SelectAll, Some(VIEW_CONTEXT)),
-        KeyBinding::new("cmd-c", pdf_view::Copy, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-a", editor::actions::SelectAll, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-c", editor::actions::Copy, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-k r", editor::RevealInFileManager, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-alt-j", ShowInPdf, Some(TEX_EDITOR_CONTEXT)),
     ]);

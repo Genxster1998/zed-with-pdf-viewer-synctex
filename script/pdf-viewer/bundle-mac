@@ -74,12 +74,8 @@ export ZED_REMOTE_SERVER_RELEASE_CHANNEL=stable
 export ZED_BUNDLE=true
 export CARGO_BUNDLE_SKIP_BUILD=true
 export CXXFLAGS="-stdlib=libc++"
-# Upstream release builds use thin LTO, one codegen unit and debug info, which
-# make a release build take several times longer. These overrides keep it quick
-# at a small runtime cost; set them yourself to go back.
-export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-false}"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-0}"
+export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
 export CARGO_INCREMENTAL=0
 
 zed_features=()
@@ -93,8 +89,10 @@ fi
 rustup target add "${target_triple}"
 
 echo "Building zed and cli for ${target_triple}"
-cargo build --release --package zed --target "${target_triple}" "${zed_features[@]+"${zed_features[@]}"}"
-cargo build --release --package cli --target "${target_triple}"
+# Match upstream's size profile and keep Rust symbols local so ld can dead-strip them.
+cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed --target "${target_triple}" \
+    "${zed_features[@]+"${zed_features[@]}"}" -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
+cargo --config .cargo/bundle-config.toml build --release --package cli --target "${target_triple}"
 
 pdfium_dir="target/${target_triple}/pdfium"
 script/pdf-viewer/fetch-pdfium "${target_triple}" "${pdfium_dir}"
@@ -150,6 +148,8 @@ curl --fail --silent --show-error --location \
     | tar -xz -C "${git_dir}" bin/git
 mv "${git_dir}/bin/git" "${app_path}/Contents/MacOS/git"
 rm -rf "${git_dir}"
+du -h "${app_path}/Contents/MacOS/"* "${app_path}/Contents/Frameworks/libpdfium.dylib"
+du -sh "${app_path}"
 
 echo "Signing (ad-hoc)"
 entitlements="$(mktemp)"

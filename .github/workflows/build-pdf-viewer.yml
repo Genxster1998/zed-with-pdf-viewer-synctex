@@ -102,7 +102,9 @@ jobs:
         run: cargo test --package pdf_viewer --package kkpdf-zed --package cli
 
       - name: Build Zed
-        run: cargo build --release --package zed --bin zed --package cli --bin cli
+        run: |
+          cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
+          cargo --config .cargo/bundle-config.toml build --release --package cli --bin cli
 
       - name: Package as "Zed Dev.app" with Pdfium
         run: |
@@ -152,6 +154,8 @@ jobs:
           PLIST
           plutil -lint "${app}/Contents/Info.plist"
           tar --create --gzip --file zed-pdf-viewer-macos-arm64.tar.gz "${app}"
+          du -h "${app}/Contents/MacOS/"* "${app}/Contents/Frameworks/libpdfium.dylib"
+          du -sh "${app}" zed-pdf-viewer-macos-arm64.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
