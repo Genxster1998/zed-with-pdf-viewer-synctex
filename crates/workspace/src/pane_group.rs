@@ -1336,14 +1336,11 @@ mod element {
             let mut origin = bounds.origin;
             let space_per_flex = bounds.size.along(self.axis) / total_flex;
 
-            let mut bounding_boxes = self.bounding_boxes.lock();
-            bounding_boxes.clear();
-
             let mut layout = PaneAxisLayout {
                 dragged_handle,
-                children: Vec::new(),
+                children: Vec::with_capacity(len),
             };
-            for (ix, mut child) in mem::take(&mut self.children).into_iter().enumerate() {
+            for (ix, child) in mem::take(&mut self.children).into_iter().enumerate() {
                 let child_flex = flexes[ix];
 
                 let child_size = bounds
@@ -1356,10 +1353,6 @@ mod element {
                     size: child_size,
                 };
 
-                bounding_boxes.push(Some(child_bounds));
-                child.layout_as_root(child_size.into(), window, cx);
-                child.prepaint_at(origin, window, cx);
-
                 origin = origin.apply_along(self.axis, |val| val + child_size.along(self.axis));
 
                 let is_leaf_pane = self.is_leaf_pane_mask.get(ix).copied().unwrap_or(true);
@@ -1370,6 +1363,19 @@ mod element {
                     handle: None,
                     is_leaf_pane,
                 })
+            }
+
+            {
+                // A child can query the workspace for its bounds while it lays out.
+                let mut bounding_boxes = self.bounding_boxes.lock();
+                bounding_boxes.clear();
+                bounding_boxes.extend(layout.children.iter().map(|child| Some(child.bounds)));
+            }
+            for child in &mut layout.children {
+                child
+                    .element
+                    .layout_as_root(child.bounds.size.into(), window, cx);
+                child.element.prepaint_at(child.bounds.origin, window, cx);
             }
 
             for (ix, child_layout) in layout.children.iter_mut().enumerate() {
