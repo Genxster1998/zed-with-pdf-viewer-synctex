@@ -860,16 +860,43 @@ async fn clicking_a_link_scrolls_to_its_target_and_going_back_returns(cx: &mut T
     let before = cx.read(|cx| view.read(cx).top_anchor().unwrap());
     assert_eq!(before.page_index, 0);
 
-    // Hovering a link shows a pointing hand.
+    // A web link shows the pointing hand without requesting a PDF render.
+    let web_link = window_point(cx, 150., 382.);
+    cx.simulate_mouse_move(web_link, None, gpui::Modifiers::none());
+    cx.read(|cx| {
+        assert!(view.read(cx).hovering_link);
+        assert!(view.read(cx).link_preview.is_none());
+    });
+
     let on_link = window_point(cx, 150., 182.);
     cx.simulate_mouse_move(on_link, None, gpui::Modifiers::none());
-    cx.read(|cx| assert!(view.read(cx).hovering_link));
+    cx.read(|cx| {
+        let preview = view.read(cx).link_preview.as_ref().expect("preview queued");
+        assert_eq!(preview.target.page_index, 1);
+        assert!(preview.image.is_none());
+    });
+    cx.simulate_mouse_move(web_link, None, gpui::Modifiers::none());
+    cx.read(|cx| assert!(view.read(cx).link_preview.is_none()));
+    cx.simulate_mouse_move(on_link, None, gpui::Modifiers::none());
+    cx.executor().advance_clock(LINK_PREVIEW_DELAY);
+    for _ in 0..200 {
+        draw(cx);
+        if cx.read(|cx| view.read(cx).render_link_preview(cx).is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.read(|cx| {
+        assert!(view.read(cx).render_link_preview(cx).is_some());
+        assert_eq!(view.read(cx).top_anchor(), Some(before));
+    });
 
     // Clicking the equation link puts its target, page 2 at 392 points, at the top.
     cx.simulate_click(on_link, gpui::Modifiers::none());
     draw(cx);
     cx.read(|cx| {
         let view = view.read(cx);
+        assert!(view.link_preview.is_none());
         let anchor = view.top_anchor().unwrap();
         assert_eq!(anchor.page_index, 1);
         assert!((anchor.y - 392.).abs() < 1., "scrolled to {anchor:?}");
