@@ -197,6 +197,7 @@ Thumbnails render at the current display scale for visible rows and nearby pages
 The worker converts both from the PDF's own coordinates (origin at the bottom left of the media box) to the top-left page points the viewer uses, with `FPDF_PageToDevice`, so offset media boxes come out right.
 `PdfView` asks for the links of each visible page once per document version and keeps them in `links`.
 Hovering a link shows a pointing hand; pressing and releasing the left button on it without dragging follows it.
+After a short pause on an internal link, the PDF worker renders a small crop around its destination. Moving away or scrolling dismisses the preview and cancels pending work.
 A position in the document is scrolled to the top of the view, after the current position is pushed to the pane's navigation history; `Item::navigate` brings a recorded position back, so Zed's Go Back and Go Forward move between them.
 URIs open in the browser.
 

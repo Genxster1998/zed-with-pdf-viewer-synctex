@@ -111,7 +111,7 @@ Select **Build with Tectonic** from the task picker or **Build LaTeX** in the ed
 - Live reload: when the PDF changes on disk, for example after LaTeX or Typst recompiles it, the view updates in place and keeps your position.
   You can also run `pdf viewer: reload` from the command palette.
 - Drag to pan, split panes, and session restore of the page and zoom you were at.
-- Clickable links: links within the document, such as LaTeX references to equations, citations and sections, scroll to their target, and Go Back (Ctrl + - on macOS) returns to where you were; web links open in your browser.
+- Hover over an internal link, such as a LaTeX equation reference, to preview its destination. Click to jump there, and use Go Back (Ctrl + - on macOS) to return. Web links open in your browser.
 - Pages always show the document's original colors.
 
 ## Install on macOS

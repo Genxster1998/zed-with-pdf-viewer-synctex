@@ -126,6 +126,7 @@ const HIGHLIGHT_PADDING: f32 = 2.;
 /// How far the mouse may move between pressing and releasing on a link for the
 /// press to count as a click rather than a drag.
 const LINK_CLICK_SLOP: Pixels = px(4.);
+const LINK_PREVIEW_DELAY: Duration = Duration::from_millis(450);
 /// How long typing in the search bar must settle before the document is searched.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Pages searched per worker job, so renders are served between search jobs.
@@ -353,6 +354,16 @@ struct ThumbnailImage {
 
 struct DraggedPdfSidebar(gpui::EntityId);
 
+struct LinkPreview {
+    target: PageAnchor,
+    pointer: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+    scroll_position: Point<Pixels>,
+    raster_scale: f32,
+    image: Option<Arc<RenderImage>>,
+    _task: Task<()>,
+}
+
 fn thumbnail_raster_size(list_width: Pixels, scale_factor: f32) -> (u32, u32) {
     let bucket = |length: Pixels, max_pixels: u32| {
         ((f32::from(length) * scale_factor).ceil() as u32)
@@ -459,6 +470,7 @@ pub struct PdfView {
     links: PageLinks,
     /// Whether the mouse is over a link, which shows a pointing hand.
     hovering_link: bool,
+    link_preview: Option<LinkPreview>,
     /// A link pressed with the mouse, followed if the button is released close by.
     pressed_link: Option<(Point<Pixels>, LinkTarget)>,
     nav_history: Option<ItemNavHistory>,
@@ -504,6 +516,7 @@ impl PdfView {
         cx.on_release_in(window, |this, window, _| {
             this.tiles.clear(window);
             this.release_thumbnails(window);
+            this.release_link_preview(window);
         })
         .detach();
 
@@ -528,6 +541,7 @@ impl PdfView {
             highlight_task: None,
             links: PageLinks::default(),
             hovering_link: false,
+            link_preview: None,
             pressed_link: None,
             nav_history: None,
             sidebar_open: false,
@@ -564,6 +578,7 @@ impl PdfView {
             // re-rendered tiles arrive, so a reload doesn't flash.
             PdfItemEvent::Reloaded => {
                 self.tiles.failed.clear();
+                self.release_link_preview(window);
                 // Everything below read the whole document, so fetch it for the
                 // new version when it is next shown.
                 self.outline = None;
@@ -1507,6 +1522,135 @@ impl PdfView {
         })
     }
 
+    fn show_link_preview(
+        &mut self,
+        target: Option<PageAnchor>,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.link_preview.as_ref().map(|preview| preview.target) == target {
+            return;
+        }
+        self.dismiss_link_preview(window, cx);
+        let Some(target) = target else {
+            return;
+        };
+        let item = self.pdf_item.read(cx);
+        let document = item.document();
+        let Some(page) = document.pages.get(target.page_index) else {
+            return;
+        };
+
+        let scale = window.scale_factor().clamp(1., 2.);
+        let (page_width, page_height) = raster_size(*page, scale);
+        let viewport = window.viewport_size();
+        if viewport.width < px(96.) || viewport.height < px(112.) {
+            return;
+        }
+        let width = ((f32::from(viewport.width) - 24.).clamp(1., 360.) * scale).round() as u32;
+        let height = ((f32::from(viewport.height) - 64.).clamp(1., 184.) * scale).round() as u32;
+        let width = width.min(page_width);
+        let height = height.min(page_height);
+        let request = TileRequest {
+            document: document.id,
+            page_index: target.page_index,
+            scale,
+            x: (((target.x - 28.) * scale).round() as u32).min(page_width - width),
+            y: (((target.y - 28.) * scale).round() as u32).min(page_height - height),
+            width,
+            height,
+        };
+        let task = cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(LINK_PREVIEW_DELAY).await;
+            let result = async {
+                let worker = PdfWorker::global()?;
+                let (sender, receiver) = oneshot::channel();
+                let _ticket = worker.render(request, move |result| drop(sender.send(result)));
+                let image = receiver.await??;
+                view.update_in(cx, |view, _, cx| {
+                    if let Some(preview) = view.link_preview.as_mut()
+                        && preview.target == target
+                    {
+                        preview.image = render_image(image).map(Arc::new);
+                        cx.notify();
+                    }
+                })
+            };
+            result.await.log_err();
+        });
+        self.link_preview = Some(LinkPreview {
+            target,
+            pointer,
+            viewport: self.scroll.viewport_bounds(),
+            scroll_position: self.scroll.scroll_position(),
+            raster_scale: scale,
+            image: None,
+            _task: task,
+        });
+    }
+
+    fn release_link_preview(&mut self, window: &mut Window) -> bool {
+        if let Some(preview) = self.link_preview.take()
+            && let Some(image) = preview.image
+        {
+            window.drop_image(image).log_err();
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_link_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.release_link_preview(window) {
+            cx.notify();
+        }
+    }
+
+    fn render_link_preview(&self, cx: &App) -> Option<AnyElement> {
+        let preview = self.link_preview.as_ref()?;
+        if preview.scroll_position != self.scroll.scroll_position() {
+            return None;
+        }
+        let image = preview.image.clone()?;
+        let size = image.size(0);
+        let width = px(size.width.0 as f32 / preview.raster_scale);
+        let height = px(size.height.0 as f32 / preview.raster_scale);
+        let colors = cx.theme().colors();
+        let card = v_flex()
+            .w(width)
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_md()
+            .overflow_hidden()
+            .child(
+                div().px_2().py_1().child(
+                    Label::new(format!("Page {}", preview.target.page_index + 1))
+                        .size(LabelSize::Small),
+                ),
+            )
+            .child(
+                img(ImageSource::Render(image))
+                    .w_full()
+                    .h(height)
+                    .object_fit(gpui::ObjectFit::Contain),
+            );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .attach(
+                        Bounds::new(preview.pointer, gpui::Size::default()),
+                        gpui::Anchor::BottomRight,
+                    )
+                    .offset(point(px(12.), px(16.)))
+                    .child(card),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     /// Follows a link: scrolls to its target in the document, remembering where the view
     /// was so that going back returns there, or opens a web address in the browser.
     fn follow_link(&mut self, target: LinkTarget, cx: &mut Context<Self>) {
@@ -1791,7 +1935,13 @@ impl PdfView {
         }
     }
 
-    fn handle_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_link_preview(window, cx);
         let delta = event.delta.pixel_delta(LINE_HEIGHT);
         if event.modifiers.platform || event.modifiers.control {
             let factor = (1. + f32::from(delta.y) * 0.01).clamp(0.5, 2.);
@@ -1801,7 +1951,8 @@ impl PdfView {
         }
     }
 
-    fn handle_pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_link_preview(window, cx);
         self.zoom_by(1. + event.delta, Some(event.position), cx);
     }
 
@@ -1811,6 +1962,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_link_preview(window, cx);
         window.focus(&self.focus_handle, cx);
         if event.button == MouseButton::Left && event.modifiers.secondary(cx) {
             self.show_source_at(event.position, window, cx);
@@ -1869,7 +2021,7 @@ impl PdfView {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(anchor_position) = self.selection_drag {
@@ -1892,7 +2044,19 @@ impl PdfView {
             return;
         }
         let Some(previous) = self.drag_position else {
-            let hovering_link = self.link_at(event.position).is_some();
+            let link = self.link_at(event.position);
+            let hovering_link = link.is_some();
+            let target = match link.map(|link| &link.target) {
+                Some(LinkTarget::Page { page_index, x, y }) if event.pressed_button.is_none() => {
+                    Some(PageAnchor {
+                        page_index: *page_index,
+                        x: x.unwrap_or(0.),
+                        y: y.unwrap_or(0.),
+                    })
+                }
+                _ => None,
+            };
+            self.show_link_preview(target, event.position, window, cx);
             if hovering_link != self.hovering_link {
                 self.hovering_link = hovering_link;
                 cx.notify();
@@ -2032,6 +2196,15 @@ impl PdfView {
         let raster_scale = raster_zoom * scale_factor;
         let scale_key = (raster_scale * 1024.).round() as u32;
         let scroll_position = self.scroll.scroll_position();
+        if self.link_preview.as_ref().is_some_and(|preview| {
+            preview.viewport != viewport || preview.scroll_position != scroll_position
+        }) {
+            let view = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |view, cx| view.dismiss_link_preview(window, cx))
+                    .log_err();
+            });
+        }
         let visible = Bounds::new(scroll_position, viewport.size);
         // Prefetch half a screen above and below.
         let margin = viewport.size.height / 2.;
@@ -2913,6 +3086,7 @@ impl Render for PdfView {
             .as_ref()
             .map(|search| self.render_search_bar(search, cx));
         let accessible_selection = window.is_a11y_active().then(|| self.accessible_selection());
+        let link_preview = self.render_link_preview(cx);
 
         // The pages carry the `PdfViewer` key context and the focus, so the
         // search bar's editor is not inside it and its bindings (Space,
@@ -3037,6 +3211,14 @@ impl Render for PdfView {
                                 cx.listener(Self::handle_mouse_down),
                             )
                             .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                            .on_hover(cx.listener(|view, hovering: &bool, window, cx| {
+                                if !hovering {
+                                    view.dismiss_link_preview(window, cx);
+                                    if std::mem::take(&mut view.hovering_link) {
+                                        cx.notify();
+                                    }
+                                }
+                            }))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
                             .on_mouse_up(
                                 MouseButton::Middle,
@@ -3060,6 +3242,7 @@ impl Render for PdfView {
                             ),
                     ),
             )
+            .when_some(link_preview, |this, preview| this.child(preview))
     }
 }
 
