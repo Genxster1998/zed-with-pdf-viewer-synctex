@@ -59,7 +59,15 @@ jobs:
         run: cargo fmt --package pdf_viewer --package kkpdf-zed -- --check
 
       - name: Build Zed
-        run: cargo build --release --package zed --bin zed --package cli --bin cli
+        run: |
+          lld="$(clang -print-prog-name=ld.lld)"
+          if [[ "$lld" != /* ]]; then
+            lld="$(command -v "$lld")"
+          fi
+          cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed -- \
+            -C linker=clang -C llvm-args=-addrsig -C link-arg=-fuse-ld=lld \
+            -C "link-arg=--ld-path=$lld" -C link-arg=-Wl,--icf=safe
+          cargo --config .cargo/bundle-config.toml build --release --package cli --bin cli
 
       - name: Bundle with Pdfium
         run: |

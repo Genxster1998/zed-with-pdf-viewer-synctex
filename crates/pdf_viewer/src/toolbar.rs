@@ -185,6 +185,15 @@ impl Render for PdfViewToolbarControls {
             .gap_1()
             .child(
                 button(
+                    "pdf-toggle-sidebar",
+                    IconName::ListTree,
+                    "Toggle Sidebar",
+                    ToggleSidebar.boxed_clone(),
+                )
+                .toggle_state(sidebar_open),
+            )
+            .child(
+                button(
                     "pdf-first-page",
                     IconName::ArrowUp,
                     "First Page",
@@ -244,15 +253,6 @@ impl Render for PdfViewToolbarControls {
                     ToggleDualPage.boxed_clone(),
                 )
                 .toggle_state(dual_page),
-            )
-            .child(
-                button(
-                    "pdf-toggle-sidebar",
-                    IconName::ListTree,
-                    "Toggle Sidebar",
-                    ToggleSidebar.boxed_clone(),
-                )
-                .toggle_state(sidebar_open),
             )
             .child(button(
                 "pdf-search",

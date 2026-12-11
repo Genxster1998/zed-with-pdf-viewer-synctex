@@ -8,6 +8,20 @@
 
 Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
 
+## PDF viewer and LaTeX
+
+This community fork adds a built-in PDF viewer and SyncTeX navigation between a LaTeX source file and its compiled PDF. The PDF refreshes in place after each build. Use **Cmd-F** on macOS or **Ctrl-F** on Linux and Windows to search it.
+
+For a Tectonic project, run this from the directory containing the root `main.tex`:
+
+```sh
+tectonic --synctex --keep-logs main.tex
+```
+
+Use **Preview PDF** in the LaTeX editor's tab bar to open the result beside the source. With the separate `synctex` command installed, **Cmd-click** on macOS or **Ctrl-click** on Linux and Windows jumps back to the source from the PDF.
+
+See the [PDF viewer guide](.github/README.md) for the Tectonic build task, shortcuts, and texlab setup.
+
 ---
 
 ### Installation

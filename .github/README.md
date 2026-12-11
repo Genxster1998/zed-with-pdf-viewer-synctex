@@ -2,8 +2,7 @@
 
 [Zed](https://zed.dev), the fast collaborative code editor, with a built-in PDF viewer and SyncTeX for LaTeX: jump from a line of LaTeX to the place it appears in the PDF, and from the PDF back to the line.
 
-This is [Zed with PDF Viewer](https://github.com/TendonT52/zed-with-pdf-viewer) by TendonT52 plus SyncTeX support.
-The PDF viewer itself, and everything else described below, comes from that fork; this one adds the jumps between LaTeX sources and their PDF.
+This fork builds on [Zed with PDF Viewer](https://github.com/TendonT52/zed-with-pdf-viewer) by TendonT52 and adds SyncTeX, LaTeX build and preview controls, and a project-wide LaTeX outline.
 
 > This is an unofficial community fork.
 > It is not affiliated with or endorsed by Zed Industries, or by the maintainer of Zed with PDF Viewer.
@@ -64,6 +63,32 @@ Merge this into your Zed settings to use the built-in viewer for texlab forward 
 
 Use the fork's `zed` CLI if it is on your PATH. The CI artifacts include `zed-cli` beside the Linux app binary and `Zed Dev.app/Contents/MacOS/cli` on macOS. The LaTeX extension honors explicit forward-search settings. To have texlab build on save and jump after each successful build, set both `build.onSave` and `build.forwardSearchAfter` to `true` in the same `texlab` object. [LaTeX extension preview settings](https://github.com/rzukic/zed-latex/wiki/Preview) · [texlab configuration](https://github.com/latex-lsp/texlab/wiki/Configuration)
 
+### Build with Tectonic
+
+From the directory containing the root `main.tex`, run:
+
+```sh
+tectonic --synctex --keep-logs main.tex
+```
+
+Tectonic writes `main.pdf`, `main.synctex.gz`, and `main.log` beside the source. Its first build may download packages. Subsequent builds reuse the cached files. Install the separate `synctex` command for source-to-PDF and PDF-to-source jumps.
+
+To run the same command from Zed, open that directory as a project and put this task in `.zed/tasks.json`:
+
+```json
+[
+  {
+    "label": "Build with Tectonic",
+    "command": "tectonic",
+    "args": ["--synctex", "--keep-logs", "main.tex"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "tags": ["latex-build"]
+  }
+]
+```
+
+Select **Build with Tectonic** from the task picker or **Build LaTeX** in the editor tab bar. Open **Preview PDF** once to show the result in a split. Later builds refresh the preview in place. If your root file has a different name, update the task argument.
+
 ### Editor controls
 
 - Quick actions are next to the pane buttons, under **Quick Actions** in narrow panes. The idle editor toolbar is hidden by default. Set `"toolbar": { "breadcrumbs": true }` to show breadcrumbs.
@@ -80,7 +105,11 @@ Use the fork's `zed` CLI if it is on your PATH. The CI artifacts include `zed-cl
 - Zoom with Cmd + scroll, trackpad pinch, or the toolbar, from 10% to 1600%, anchored at the cursor.
 - Fit width, fit page, and actual size modes.
 - Page navigation: previous and next page buttons, arrow keys, Page Up and Page Down, Space, and jumping to a typed page number (Ctrl+G).
+- Document search with previous and next match navigation.
+- Text selection across pages, double-click word selection, copy, and select all.
+- The leftmost button in the PDF toolbar opens the sidebar for the document outline, page thumbnails, and annotations. Drag its right edge to resize it, or double-click the edge to reset the width. Thumbnails adapt to the sidebar width and display scale.
 - Live reload: when the PDF changes on disk, for example after LaTeX or Typst recompiles it, the view updates in place and keeps your position.
+  You can also run `pdf viewer: reload` from the command palette.
 - Drag to pan, split panes, and session restore of the page and zoom you were at.
 - Clickable links: links within the document, such as LaTeX references to equations, citations and sections, scroll to their target, and Go Back (Ctrl + - on macOS) returns to where you were; web links open in your browser.
 - Pages always show the document's original colors.
@@ -121,6 +150,12 @@ It does not auto-update itself; new versions appear on the releases page.
 | First and last page | Home and End, Cmd + Up and Cmd + Down | Home and End, Ctrl + Home and Ctrl + End |
 | Go to page | Ctrl + G | Ctrl + G |
 | Scroll | Up, Down, Page Up, Page Down, Space, Shift + Space | Same |
+| Find in the PDF | Cmd + F | Ctrl + F |
+| Next or previous match in the search field | Enter or Shift + Enter | Same |
+| Close the search field | Escape | Escape |
+| Toggle the PDF sidebar | Cmd + Shift + O | Ctrl + Shift + O |
+| Copy selected text | Cmd + C | Ctrl + C |
+| Select all PDF text | Cmd + A | Ctrl + A |
 
 All actions are also in the command palette under `pdf viewer:`.
 
@@ -141,7 +176,7 @@ cargo run --features gpui_platform/runtime_shaders
 To build the macOS app and DMG yourself, run `script/pdf-viewer/bundle-mac`.
 The DMG is written to `target/pdf-viewer/`.
 
-The viewer code is cross-platform, but only macOS builds are published and tested so far.
+The [PDF viewer workflow](workflows/build-pdf-viewer.yml) builds and tests Linux x86_64 and macOS Apple Silicon and uploads both bundles as GitHub Actions artifacts.
 
 ## How it relates to Zed with PDF Viewer
 

@@ -37,7 +37,7 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `crates/workspace/src/pane_group.rs` | Publishes pane bounds before laying out the children so the tab bar can measure its pane during layout. |
 | `crates/tasks_ui/src/tasks_ui.rs` | Lets the LaTeX build button run one chosen recipe with the root file's task context. |
 | `crates/zed/src/visual_test_runner.rs` | `pdf_viewer::init`, writes `sample.pdf` into the test project, and `run_pdf_viewer_visual_tests`, selected with `VISUAL_TEST_ONLY=pdf_viewer`. |
-| `assets/keymaps/default-{macos,linux,windows}.json` | One `"context": "PdfViewer"` block each, placed before the `ImageViewer` block and binding search and outline actions, followed by a `"context": "PdfSearchBar"` block binding Enter, Shift-Enter and Escape, and an `"Editor && extension == tex"` block binding `pdf_viewer::ShowInPdf` to Cmd-Alt-J (Ctrl-Alt-J on Linux and Windows). |
+| `assets/keymaps/default-{macos,linux,windows}.json` | Bind PDF page, search, and sidebar actions before the `ImageViewer` block. Bind search field actions in `PdfSearchBar > Editor` and forward SyncTeX in `Editor && extension == tex`. |
 | `crates/remote/src/transport.rs` | `remote_server_release`: with `ZED_REMOTE_SERVER_RELEASE_CHANNEL` set at build time, install the official server of that channel, named after the upstream version only. See "Remote development" in MAINTAINING.md. |
 | `crates/remote/src/transport/{ssh,wsl,docker}.rs` | Call `remote_server_release` where they picked the release channel and version of the server to install. |
 | `.github/README.md`, `.github/workflows/build-pdf-viewer.yml`, `script/pdf-viewer/*`, `.claude/*` | Fork-only files; upstream never has files at these paths. |
@@ -160,7 +160,7 @@ The toolbar also has a button that toggles the outline sidebar and one that open
 
 ### Persistence
 
-`SerializableItem` stores the file's absolute path on the host (this computer, or the remote host in remote projects) and a small JSON state (`zoom_mode`, the page anchor at the top of the viewport, and whether the outline sidebar is open) in the `pdf_viewers` table.
+`SerializableItem` stores the file's absolute path on the host (this computer, or the remote host in remote projects) and a small JSON state (`zoom_mode`, the page anchor at the top of the viewport, sidebar visibility and width, and page spread) in the `pdf_viewers` table.
 The view emits `PdfViewEvent::StateChanged` 500 ms after the user stops scrolling or zooming, which tells the workspace to serialize.
 Unknown JSON fields are ignored, so older saved states keep loading.
 
@@ -174,7 +174,8 @@ A reload re-runs the search for the new document version.
 
 The outline sidebar (`Ctrl-Shift-O` / `Cmd-Shift-O`, or the toolbar button) lists the document's bookmarks depth-first with indentation and target page numbers, fetched lazily from the worker and re-fetched after every reload.
 Entries resolve to the same `LinkTarget` links use, so clicking one scrolls there and pushes to the pane's navigation history; the entry nearest the current page is highlighted.
-Whether the sidebar is open persists with the view state.
+Drag the sidebar's right edge to resize it. The sidebar leaves space for the PDF in narrow panes while keeping the preferred width for larger panes.
+Thumbnails render at the current display scale for visible rows and nearby pages. When the width changes, they keep their previous bitmaps until the new renders are ready.
 
 ## Decisions and alternatives
 
@@ -218,7 +219,7 @@ The search for PDFs then uses the worktree listing (`ProjectFiles`) instead of t
 ## Known limitations and ideas
 
 - No text selection or copy inside PDFs yet.
-- No thumbnail sidebar; the outline sidebar has no collapse controls and always shows every entry.
+- The outline sidebar has no collapse controls and always shows every entry.
 - Search is case-insensitive only; whole-word and case-sensitive toggles are ideas.
 - In remote projects every reload downloads the whole file again.
 - Only macOS builds are published; Linux and Windows builds compile the same code but are untested.
