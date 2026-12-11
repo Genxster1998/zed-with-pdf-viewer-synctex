@@ -130,11 +130,13 @@ const LINK_CLICK_SLOP: Pixels = px(4.);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Pages searched per worker job, so renders are served between search jobs.
 const SEARCH_CHUNK_PAGES: usize = 16;
-/// Width of the sidebar.
-const SIDEBAR_WIDTH: Pixels = px(280.);
+const DEFAULT_SIDEBAR_WIDTH: Pixels = px(280.);
+const MIN_SIDEBAR_WIDTH: Pixels = px(160.);
+const MAX_SIDEBAR_WIDTH: Pixels = px(440.);
+const SIDEBAR_PANE_FRACTION: f32 = 0.55;
+const THUMBNAIL_PADDING: Pixels = px(16.);
+const THUMBNAIL_MAX_HEIGHT: Pixels = px(384.);
 const THUMBNAIL_PREFETCH_PAGES: usize = 2;
-/// Width of rendered thumbnails, in device pixels.
-const THUMBNAIL_WIDTH: u32 = 128;
 /// Space between text selection rectangles, in points, that still counts as one line.
 const SELECTION_LINE_GAP: f32 = 20.;
 /// Search matches other than the current one.
@@ -337,9 +339,30 @@ enum OutlineState {
 struct ThumbnailsState {
     list: ListState,
     visible: Range<usize>,
-    /// Failed pages are cached as `None` until they scroll out of range.
-    images: HashMap<usize, Option<Arc<RenderImage>>>,
+    images: HashMap<usize, ThumbnailImage>,
     pending: Option<Task<()>>,
+    requested_size: Option<(u32, u32)>,
+    raster_size: Option<(u32, u32)>,
+    resize_task: Option<Task<()>>,
+}
+
+struct ThumbnailImage {
+    raster_size: (u32, u32),
+    image: Option<Arc<RenderImage>>,
+}
+
+struct DraggedPdfSidebar(gpui::EntityId);
+
+fn thumbnail_raster_size(list_width: Pixels, scale_factor: f32) -> (u32, u32) {
+    let bucket = |length: Pixels, max_pixels: u32| {
+        ((f32::from(length) * scale_factor).ceil() as u32)
+            .clamp(1, max_pixels)
+            .next_multiple_of(32)
+    };
+    (
+        bucket(list_width - THUMBNAIL_PADDING * 2., 768),
+        bucket(THUMBNAIL_MAX_HEIGHT, 1024),
+    )
 }
 
 impl ThumbnailsState {
@@ -401,6 +424,8 @@ struct SerializedViewState {
     #[serde(default, alias = "outline_open")]
     sidebar_open: bool,
     #[serde(default)]
+    sidebar_width: Option<f32>,
+    #[serde(default)]
     page_spread: PageSpread,
 }
 
@@ -439,6 +464,7 @@ pub struct PdfView {
     nav_history: Option<ItemNavHistory>,
     /// Whether the sidebar is shown.
     sidebar_open: bool,
+    sidebar_width: Pixels,
     /// Which page of the sidebar is shown.
     sidebar_tab: SidebarTab,
     /// How pages are grouped into rows.
@@ -505,6 +531,7 @@ impl PdfView {
             pressed_link: None,
             nav_history: None,
             sidebar_open: false,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_tab: SidebarTab::default(),
             page_spread: PageSpread::default(),
             outline: None,
@@ -1009,6 +1036,9 @@ impl PdfView {
                     visible: 0..0,
                     images: HashMap::new(),
                     pending: None,
+                    requested_size: None,
+                    raster_size: None,
+                    resize_task: None,
                 });
             }
             SidebarTab::Annotations => self.request_annotations(cx),
@@ -1059,6 +1089,7 @@ impl PdfView {
         &mut self,
         generation: u64,
         visible: Range<usize>,
+        raster_size: (u32, u32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1077,29 +1108,51 @@ impl PdfView {
             if wanted.contains(page_index) {
                 true
             } else {
-                if let Some(image) = image.take() {
+                if let Some(image) = image.image.take() {
                     window.drop_image(image).log_err();
                 }
                 false
             }
         });
-        self.request_next_thumbnail(cx);
+        if state.requested_size != Some(raster_size) {
+            state.requested_size = Some(raster_size);
+            state.resize_task = None;
+            if state.raster_size.is_none() {
+                state.raster_size = Some(raster_size);
+            } else if state.raster_size != Some(raster_size) {
+                state.resize_task = Some(cx.spawn_in(window, async move |view, cx| {
+                    cx.background_executor().timer(RASTER_SETTLE).await;
+                    view.update_in(cx, |view, window, cx| {
+                        if let Some(state) = &mut view.thumbnails {
+                            state.raster_size = Some(raster_size);
+                            state.resize_task = None;
+                            view.request_next_thumbnail(window, cx);
+                        }
+                    })
+                    .log_err();
+                }));
+            }
+        }
+        self.request_next_thumbnail(window, cx);
     }
 
-    fn request_next_thumbnail(&mut self, cx: &mut Context<Self>) {
+    fn request_next_thumbnail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = &mut self.thumbnails else {
             return;
         };
         if state.pending.is_some() {
             return;
         }
+        let Some(raster_size) = state.raster_size else {
+            return;
+        };
         let wanted = state.wanted_pages();
-        let Some(page_index) = state
-            .visible
-            .clone()
-            .chain(wanted)
-            .find(|index| !state.images.contains_key(index))
-        else {
+        let Some(page_index) = state.visible.clone().chain(wanted).find(|index| {
+            state
+                .images
+                .get(index)
+                .is_none_or(|image| image.raster_size != raster_size)
+        }) else {
             return;
         };
         let Some(worker) = PdfWorker::global().log_err() else {
@@ -1114,12 +1167,13 @@ impl PdfView {
         worker.thumbnails(
             item.document().id,
             page_index..page_index + 1,
-            THUMBNAIL_WIDTH,
+            raster_size.0,
+            raster_size.1,
             move |result| {
                 drop(sender.send(result));
             },
         );
-        state.pending = Some(cx.spawn(async move |this, cx| {
+        state.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let thumbnail = match receiver.await {
                 Ok(Ok(thumbnails)) => thumbnails.into_iter().next(),
                 Ok(Err(error)) => {
@@ -1128,12 +1182,13 @@ impl PdfView {
                 }
                 Err(_) => None,
             };
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let Some(state) = &mut this.thumbnails else {
                     return;
                 };
                 state.pending = None;
                 if this.pdf_item.read(cx).generation() == generation
+                    && state.raster_size == Some(raster_size)
                     && state.wanted_pages().contains(&page_index)
                 {
                     let image = thumbnail
@@ -1145,10 +1200,16 @@ impl PdfView {
                             })
                         })
                         .map(Arc::new);
-                    state.images.insert(page_index, image);
+                    if let Some(previous) = state
+                        .images
+                        .insert(page_index, ThumbnailImage { raster_size, image })
+                        && let Some(previous) = previous.image
+                    {
+                        window.drop_image(previous).log_err();
+                    }
                     cx.notify();
                 }
-                this.request_next_thumbnail(cx);
+                this.request_next_thumbnail(window, cx);
             })
             .log_err();
         }));
@@ -1627,7 +1688,10 @@ impl PdfView {
     fn release_thumbnails(&mut self, window: &mut Window) {
         if let Some(state) = &mut self.thumbnails {
             state.visible = 0..0;
-            for image in state.images.drain().filter_map(|(_, image)| image) {
+            state.requested_size = None;
+            state.raster_size = None;
+            state.resize_task = None;
+            for image in state.images.drain().filter_map(|(_, image)| image.image) {
                 window.drop_image(image).log_err();
             }
         }
@@ -1867,6 +1931,7 @@ impl PdfView {
             zoom_mode: self.zoom_mode,
             anchor: self.top_anchor(),
             sidebar_open: self.sidebar_open,
+            sidebar_width: Some(self.sidebar_width.into()),
             page_spread: self.page_spread,
         }
     }
@@ -1874,6 +1939,12 @@ impl PdfView {
     fn restore_state(&mut self, state: SerializedViewState, cx: &mut Context<Self>) {
         self.zoom_mode = state.zoom_mode;
         self.sidebar_open = state.sidebar_open;
+        self.sidebar_width = state
+            .sidebar_width
+            .filter(|width| width.is_finite())
+            .map_or(DEFAULT_SIDEBAR_WIDTH, |width| {
+                px(width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+            });
         self.page_spread = state.page_spread;
         if self.sidebar_open {
             self.request_sidebar_data(self.sidebar_tab, cx);
@@ -2366,6 +2437,7 @@ impl PdfView {
         };
         h_flex()
             .key_context("PdfSearchBar")
+            .on_action(cx.listener(Self::open_search_action))
             .on_action(cx.listener(Self::search_next_action))
             .on_action(cx.listener(Self::search_previous_action))
             .on_action(cx.listener(Self::search_dismiss_action))
@@ -2533,8 +2605,11 @@ impl PdfView {
 
         div()
             .id("pdf-sidebar")
-            .w(SIDEBAR_WIDTH)
+            .relative()
+            .w(self.sidebar_width)
+            .max_w(gpui::relative(SIDEBAR_PANE_FRACTION))
             .flex_shrink_0()
+            .overflow_hidden()
             .h_full()
             .flex()
             .flex_col()
@@ -2543,7 +2618,35 @@ impl PdfView {
             .bg(colors.panel_background)
             .child(tabs)
             .child(body)
+            .child(
+                div()
+                    .id("pdf-sidebar-resize")
+                    .absolute()
+                    .right(px(0.))
+                    .top(px(0.))
+                    .h_full()
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .block_mouse_except_scroll()
+                    .hover(|style| style.bg(colors.border_focused.opacity(0.35)))
+                    .on_drag(DraggedPdfSidebar(cx.entity_id()), |_, _, _, cx| {
+                        cx.new(|_| gpui::Empty)
+                    })
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            view.set_sidebar_width(DEFAULT_SIDEBAR_WIDTH, cx);
+                        }
+                    })),
+            )
             .into_any_element()
+    }
+
+    fn set_sidebar_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if self.sidebar_width != width {
+            self.sidebar_width = width;
+            self.state_changed(cx);
+            cx.notify();
+        }
     }
 
     /// Shows a sidebar page, fetching its data on first use.
@@ -2618,6 +2721,7 @@ impl PdfView {
         let update_range = cx.weak_entity();
         let list_state = state.list.clone();
         let previous_range = state.visible.clone();
+        let previous_size = state.requested_size;
         let generation = self.pdf_item.read(cx).generation();
 
         div()
@@ -2631,7 +2735,8 @@ impl PdfView {
                         .unwrap_or_else(|_| div().into_any_element())
                 })
                 .flex_1()
-                .p_2(),
+                .p_2()
+                .px(THUMBNAIL_PADDING),
             )
             .on_children_prepainted(move |_, window, cx| {
                 let viewport = list_state.viewport_bounds();
@@ -2644,14 +2749,21 @@ impl PdfView {
                     })
                     .last();
                 let visible = first..last.map_or(first, |index| index + 1);
-                if visible != previous_range {
+                let raster_size = thumbnail_raster_size(viewport.size.width, window.scale_factor());
+                if visible != previous_range || previous_size != Some(raster_size) {
                     let update_range = update_range.clone();
                     // List prepaint has the new row bounds, but dropping atlas
                     // images and scheduling work must wait until after the draw.
                     window.defer(cx, move |window, cx| {
                         update_range
                             .update(cx, |view, cx| {
-                                view.update_thumbnail_range(generation, visible, window, cx);
+                                view.update_thumbnail_range(
+                                    generation,
+                                    visible,
+                                    raster_size,
+                                    window,
+                                    cx,
+                                );
                             })
                             .log_err();
                     });
@@ -2668,15 +2780,11 @@ impl PdfView {
         let colors = cx.theme().colors();
         let page_number = page_index + 1;
         let active = self.current_page() == page_index;
-        let thumbnail_width = SIDEBAR_WIDTH - px(32.);
-        let height = (thumbnail_width * (page.height / page.width.max(1.)))
-            .max(px(32.))
-            .min(px(384.));
         let image = self
             .thumbnails
             .as_ref()
             .and_then(|state| state.images.get(&page_index))
-            .and_then(|image| image.clone());
+            .and_then(|entry| entry.image.clone());
         div()
             .id(("pdf-thumbnail", page_index))
             .w_full()
@@ -2692,8 +2800,10 @@ impl PdfView {
             }))
             .child(
                 div()
-                    .w(thumbnail_width)
-                    .h(height)
+                    .w_full()
+                    .aspect_ratio(page.width.max(1.) / page.height.max(1.))
+                    .min_h(px(32.))
+                    .max_h(THUMBNAIL_MAX_HEIGHT)
                     .rounded_sm()
                     .overflow_hidden()
                     .border_1()
@@ -2808,10 +2918,22 @@ impl Render for PdfView {
         // search bar's editor is not inside it and its bindings (Space,
         // arrows) don't swallow typing in the query.
         div()
+            .id("pdf-view")
             .size_full()
             .bg(cx.theme().colors().background)
             .flex()
             .flex_row()
+            .on_drag_move::<DraggedPdfSidebar>(cx.listener(
+                |view, event: &gpui::DragMoveEvent<DraggedPdfSidebar>, _, cx| {
+                    if event.drag(cx).0 == cx.entity_id() && view.sidebar_open {
+                        let max_width = (event.bounds.size.width * SIDEBAR_PANE_FRACTION)
+                            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                        let width = (event.event.position.x - event.bounds.left())
+                            .clamp(MIN_SIDEBAR_WIDTH, max_width);
+                        view.set_sidebar_width(width, cx);
+                    }
+                },
+            ))
             .when_some(sidebar, |this, sidebar| this.child(sidebar))
             .child(
                 div()

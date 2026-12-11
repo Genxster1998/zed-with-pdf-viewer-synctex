@@ -983,19 +983,36 @@ async fn search_finds_and_steps_through_matches(cx: &mut TestAppContext) {
     let Some((view, cx)) = open_pdf_bytes(sample_document(), cx).await else {
         return;
     };
+    let find_key = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    cx.update(|window, cx| {
+        cx.clear_key_bindings();
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("load the default keymap");
+        cx.bind_keys(bindings);
+        window.focus(&view.read(cx).focus_handle(cx), cx);
+    });
     cx.simulate_resize(size(px(900.), px(700.)));
     draw_until_rendered(&view, cx);
 
-    // Opening the search bar and typing a query searches after the debounce.
-    view.update_in(cx, |view, window, cx| {
-        view.open_search(window, cx);
-        let editor = view
+    cx.simulate_keystrokes(find_key);
+    draw(cx);
+    let query_editor = cx.read(|cx| {
+        view.read(cx)
             .search
             .as_ref()
-            .expect("search bar is open")
+            .expect("Find opens the PDF search bar")
             .query_editor
-            .clone();
-        editor.update(cx, |editor, cx| editor.set_text("vector", window, cx));
+            .clone()
+    });
+    query_editor.update_in(cx, |editor, window, cx| {
+        editor.set_text("vector", window, cx)
     });
     cx.executor().advance_clock(SEARCH_DEBOUNCE);
     let mut searched = false;
@@ -1023,14 +1040,13 @@ async fn search_finds_and_steps_through_matches(cx: &mut TestAppContext) {
     });
 
     // The actions step through the matches, wrapping around at both ends.
-    view.update(cx, |view, cx| view.select_next_match(cx));
+    cx.simulate_keystrokes("enter");
     draw(cx);
     cx.read(|cx| {
         let search = view.read(cx).search.as_ref().expect("search bar is open");
         assert_eq!(search.current, Some(1));
     });
-    view.update(cx, |view, cx| view.select_previous_match(cx));
-    view.update(cx, |view, cx| view.select_previous_match(cx));
+    cx.simulate_keystrokes("shift-enter shift-enter");
     draw(cx);
     cx.read(|cx| {
         let search = view.read(cx).search.as_ref().expect("search bar is open");
@@ -1039,7 +1055,7 @@ async fn search_finds_and_steps_through_matches(cx: &mut TestAppContext) {
     });
 
     // Closing the search bar clears the matches.
-    view.update_in(cx, |view, window, cx| view.close_search(window, cx));
+    cx.simulate_keystrokes("escape");
     cx.read(|cx| assert!(view.read(cx).search.is_none()));
     draw(cx);
 }
@@ -1294,17 +1310,65 @@ async fn thumbnails_follow_the_visible_sidebar_rows(cx: &mut TestAppContext) {
         return;
     };
     cx.simulate_resize(size(px(900.), px(700.)));
+    cx.simulate_scale_factor_change(1.);
     draw_until_rendered(&view, cx);
 
     view.update_in(cx, |view, window, cx| {
         view.show_sidebar_tab(SidebarTab::Thumbnails, window, cx);
     });
     wait_for_thumbnail(&view, 0, cx).await;
+    let original_width = cx.read(|cx| {
+        let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
+        state
+            .images
+            .get(&0)
+            .and_then(|entry| entry.image.as_ref())
+            .expect("thumbnail bitmap")
+            .size(0)
+            .width
+    });
+    cx.simulate_scale_factor_change(2.);
+    draw(cx);
+    cx.executor().advance_clock(RASTER_SETTLE);
+    wait_for_thumbnail(&view, 0, cx).await;
     cx.read(|cx| {
         let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
         assert!(state.visible.contains(&0));
         assert!(!state.images.contains_key(&90));
+        let thumbnail = state.images.get(&0).expect("thumbnail entry");
+        assert_eq!(thumbnail.raster_size.0, 512);
+        let image = thumbnail.image.as_ref().expect("thumbnail bitmap");
+        assert!(image.size(0).width > original_width);
     });
+
+    let handle = cx.read(|cx| {
+        let viewport = view.read(cx).scroll.viewport_bounds();
+        point(viewport.left() - px(3.), viewport.top() + px(120.))
+    });
+    cx.simulate_mouse_down(handle, MouseButton::Left, gpui::Modifiers::none());
+    for offset in [20., 100.] {
+        cx.simulate_mouse_move(
+            handle + point(px(offset), Pixels::ZERO),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw(cx);
+    }
+    cx.simulate_mouse_up(
+        handle + point(px(100.), Pixels::ZERO),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.read(|cx| {
+        let view = view.read(cx);
+        assert!(view.sidebar_width > DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(
+            view.serialized_state().sidebar_width,
+            Some(view.sidebar_width.into()),
+        );
+    });
+    draw(cx);
+    cx.executor().advance_clock(RASTER_SETTLE);
 
     cx.read(|cx| {
         let state = view.read(cx).thumbnails.as_ref().expect("thumbnail list");
@@ -1342,10 +1406,11 @@ async fn wait_for_thumbnail(view: &Entity<PdfView>, page: usize, cx: &mut Visual
     for _ in 0..20 {
         draw(cx);
         if cx.read(|cx| {
-            view.read(cx)
-                .thumbnails
-                .as_ref()
-                .is_some_and(|state| state.images.get(&page).is_some_and(Option::is_some))
+            view.read(cx).thumbnails.as_ref().is_some_and(|state| {
+                state.images.get(&page).is_some_and(|entry| {
+                    entry.image.is_some() && Some(entry.raster_size) == state.requested_size
+                })
+            })
         }) {
             return;
         }

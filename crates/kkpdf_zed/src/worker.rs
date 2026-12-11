@@ -243,6 +243,7 @@ enum Job {
         document: DocumentId,
         pages: std::ops::Range<usize>,
         width: u32,
+        height: u32,
         reply: Reply<Vec<PageThumbnail>>,
     },
     Annotations {
@@ -399,18 +400,20 @@ impl PdfWorker {
         });
     }
 
-    /// Renders `pages` as thumbnails of the given pixel width.
+    /// Renders `pages` as thumbnails within the given pixel dimensions.
     pub fn thumbnails(
         &self,
         document: DocumentId,
         pages: std::ops::Range<usize>,
         width: u32,
+        height: u32,
         reply: impl FnOnce(Result<Vec<PageThumbnail>>) + Send + 'static,
     ) {
         self.push_control(Job::Thumbnails {
             document,
             pages,
             width,
+            height,
             reply: Box::new(reply),
         });
     }
@@ -572,12 +575,13 @@ fn run(pdfium: &Pdfium, queue: &(Mutex<Queue>, Condvar)) {
                 document,
                 pages,
                 width,
+                height,
                 reply,
             } => {
                 let result = documents
                     .get_mut(&document)
                     .context("document is not open")
-                    .and_then(|document| page_thumbnails(document, pages, width));
+                    .and_then(|document| page_thumbnails(document, pages, width, height));
                 reply(result);
             }
             Job::Annotations { document, reply } => {
@@ -980,18 +984,22 @@ fn page_chars(document: &mut OpenDocument<'_>, page_index: usize) -> Result<Vec<
     Ok(chars)
 }
 
-/// Renders small images of `pages`, `width` device pixels wide.
 fn page_thumbnails(
     document: &mut OpenDocument<'_>,
     pages: std::ops::Range<usize>,
     width: u32,
+    height: u32,
 ) -> Result<Vec<PageThumbnail>> {
+    anyhow::ensure!(
+        (1..=MAX_TILE_EDGE).contains(&width) && (1..=MAX_TILE_EDGE).contains(&height),
+        "invalid thumbnail dimensions: {width} x {height}"
+    );
     let mut thumbnails = Vec::new();
     for page_index in pages {
         let page = document.page(page_index)?;
         let config = PdfRenderConfig::new()
             .set_target_width(width as i32)
-            .set_maximum_height(width.saturating_mul(2).min(MAX_TILE_EDGE) as i32)
+            .set_maximum_height(height as i32)
             .set_format(PdfBitmapFormat::BGRA)
             .set_reverse_byte_order(false)
             .set_clear_color(PdfColor::WHITE)

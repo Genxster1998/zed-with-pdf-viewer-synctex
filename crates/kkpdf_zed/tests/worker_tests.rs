@@ -148,7 +148,7 @@ fn thumb_bitmaps_fit_the_render_bounds() -> anyhow::Result<()> {
     for (height, expected_size) in [(100, (128, 64)), (12_800, (4, 256))] {
         let info = open(worker, fixture_pdf_with_page_size(200, height))?;
         let (sender, receiver) = mpsc::channel();
-        worker.thumbnails(info.id, 0..1, 128, move |result| {
+        worker.thumbnails(info.id, 0..1, 128, 256, move |result| {
             if let Err(error) = sender.send(result) {
                 eprintln!("failed to report the rendered thumbnail: {error}");
             }
