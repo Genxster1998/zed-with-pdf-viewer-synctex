@@ -114,17 +114,35 @@ Select **Build with Tectonic** from the task picker or **Build LaTeX** in the ed
 - Hover over an internal link, such as a LaTeX equation reference, to preview its destination. Click to jump there, and use Go Back (Ctrl + - on macOS) to return. Web links open in your browser.
 - Pages always show the document's original colors.
 
+### Customize link previews
+
+Run **PDF Viewer: Open Settings** from the command palette to open `pdf_viewer.json` in the Zed configuration directory.
+
+```json
+{
+  "hover_preview": {
+    "enabled": true,
+    "width": 520,
+    "height": 300
+  }
+}
+```
+
+The default preview is 360 × 184 logical pixels. Width is limited to 160–768 and height to 96–512. The preview shrinks to fit the window and destination page. Set `enabled` to `false` to turn off hover previews. Changes take effect when you save the file.
+
+The preview follows the destination stored in the PDF. In LaTeX, add `\usepackage[all]{hypcap}` after `hyperref` to move figure and table links to the start of the float.
+
 ## Install on macOS
 
 1. Download the DMG for your Mac from the [latest release](https://github.com/HomoY/zed-with-pdf-viewer-synctex/releases/latest): `aarch64` for Apple Silicon, `x86_64` for Intel.
-2. Open the DMG and drag **Zed with PDF Viewer (SyncTeX)** into Applications.
+2. Open the DMG and drag **Zed Dev** into Applications.
 3. The app is not notarized by Apple, so on first launch macOS says it "could not verify" the app.
    Click **Done** (not Move to Trash), then either:
    - open System Settings, Privacy & Security, scroll down and click **Open Anyway**, or
    - run this once in Terminal:
 
      ```bash
-     xattr -dr com.apple.quarantine "/Applications/Zed with PDF Viewer (SyncTeX).app"
+     xattr -dr com.apple.quarantine "/Applications/Zed Dev.app"
      ```
 
      If it prints "Operation not permitted", macOS is asking for permission to modify apps: allow your terminal under System Settings, Privacy & Security, App Management (or accept the prompt), then run it again.

@@ -46,6 +46,7 @@ use workspace::{
 };
 
 use crate::{
+    HoverPreviewSettings,
     layout::{
         MAX_ZOOM, MIN_ZOOM, PAGE_GAP, PageAnchor, PageLayout, PageSpread, TileRect, ZOOM_STEP,
         ZoomMode, raster_size, tiles_intersecting,
@@ -356,6 +357,7 @@ struct DraggedPdfSidebar(gpui::EntityId);
 
 struct LinkPreview {
     target: PageAnchor,
+    settings: HoverPreviewSettings,
     pointer: Point<Pixels>,
     viewport: Bounds<Pixels>,
     scroll_position: Point<Pixels>,
@@ -1529,7 +1531,14 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.link_preview.as_ref().map(|preview| preview.target) == target {
+        let settings = HoverPreviewSettings::get(cx);
+        let target = target.filter(|_| settings.enabled);
+        if self
+            .link_preview
+            .as_ref()
+            .map(|preview| (preview.target, preview.settings))
+            == target.map(|target| (target, settings))
+        {
             return;
         }
         self.dismiss_link_preview(window, cx);
@@ -1548,8 +1557,10 @@ impl PdfView {
         if viewport.width < px(96.) || viewport.height < px(112.) {
             return;
         }
-        let width = ((f32::from(viewport.width) - 24.).clamp(1., 360.) * scale).round() as u32;
-        let height = ((f32::from(viewport.height) - 64.).clamp(1., 184.) * scale).round() as u32;
+        let width =
+            ((f32::from(viewport.width) - 24.).min(settings.width as f32) * scale).round() as u32;
+        let height =
+            ((f32::from(viewport.height) - 64.).min(settings.height as f32) * scale).round() as u32;
         let width = width.min(page_width);
         let height = height.min(page_height);
         let request = TileRequest {
@@ -1571,6 +1582,7 @@ impl PdfView {
                 view.update_in(cx, |view, _, cx| {
                     if let Some(preview) = view.link_preview.as_mut()
                         && preview.target == target
+                        && preview.settings == HoverPreviewSettings::get(cx)
                     {
                         preview.image = render_image(image).map(Arc::new);
                         cx.notify();
@@ -1581,6 +1593,7 @@ impl PdfView {
         });
         self.link_preview = Some(LinkPreview {
             target,
+            settings,
             pointer,
             viewport: self.scroll.viewport_bounds(),
             scroll_position: self.scroll.scroll_position(),
@@ -1608,7 +1621,9 @@ impl PdfView {
 
     fn render_link_preview(&self, cx: &App) -> Option<AnyElement> {
         let preview = self.link_preview.as_ref()?;
-        if preview.scroll_position != self.scroll.scroll_position() {
+        if preview.settings != HoverPreviewSettings::get(cx)
+            || preview.scroll_position != self.scroll.scroll_position()
+        {
             return None;
         }
         let image = preview.image.clone()?;
@@ -2197,7 +2212,9 @@ impl PdfView {
         let scale_key = (raster_scale * 1024.).round() as u32;
         let scroll_position = self.scroll.scroll_position();
         if self.link_preview.as_ref().is_some_and(|preview| {
-            preview.viewport != viewport || preview.scroll_position != scroll_position
+            preview.viewport != viewport
+                || preview.scroll_position != scroll_position
+                || preview.settings != HoverPreviewSettings::get(cx)
         }) {
             let view = cx.weak_entity();
             window.defer(cx, move |window, cx| {

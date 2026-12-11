@@ -743,6 +743,12 @@ fn main() {
         editor::init(cx);
         image_viewer::init(cx);
         pdf_viewer::init(cx);
+        static PDF_VIEWER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+        pdf_viewer::watch_settings(
+            app_state.fs.clone(),
+            PDF_VIEWER_SETTINGS.get_or_init(|| paths::config_dir().join("pdf_viewer.json")),
+            cx,
+        );
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

@@ -29,7 +29,7 @@ Keep this list current; it is exactly the surface that can conflict when moving 
 | `Cargo.toml` | Workspace members `crates/kkpdf_zed` and `crates/pdf_viewer`; workspace dependencies `kkpdf-zed` and `pdf_viewer`. |
 | `Cargo.lock` | Regenerated; kept in its own commit (see MAINTAINING.md). |
 | `crates/zed/Cargo.toml` | Dependency on `pdf_viewer`; `pdf_viewer/test-support` in the `visual-tests` feature. |
-| `crates/zed/src/main.rs` | Registers the PDF viewer, matches a SyncTeX CLI startup request to a restored workspace, and enables the Linux CLI listener on the dev channel. |
+| `crates/zed/src/main.rs` | Registers the PDF viewer and its local settings watcher, matches a SyncTeX CLI startup request to a restored workspace, and enables the Linux CLI listener on the dev channel. |
 | `crates/zed/src/zed/open_listener.rs` | Routes both CLI forward-search requests to the PDF viewer in a matching local workspace and uses the fork's Linux CLI socket. |
 | `crates/cli/src/{cli,main}.rs` | Defines the SyncTeX IPC requests, parses `--forward-search FILE:LINE [--pdf PDF] [--right]`, and addresses the fork's Linux CLI socket. |
 | `crates/zed/src/zed.rs`, `crates/zed/src/zed/{latex,latex_outline,quick_action_bar}.rs`, `crates/zed/src/zed/latex_outline/parser.rs`, `crates/zed/src/zed/quick_action_bar/preview.rs` | Wires PDF toolbar controls, editor quick-action placement, LaTeX build and preview buttons, and the LaTeX outline panel. |
@@ -198,6 +198,7 @@ The worker converts both from the PDF's own coordinates (origin at the bottom le
 `PdfView` asks for the links of each visible page once per document version and keeps them in `links`.
 Hovering a link shows a pointing hand; pressing and releasing the left button on it without dragging follows it.
 After a short pause on an internal link, the PDF worker renders a small crop around its destination. Moving away or scrolling dismisses the preview and cancels pending work.
+The app watches `pdf_viewer.json` in its configuration directory for preview size and availability. Keeping this file local to the viewer preserves compatibility with the upstream remote server.
 A position in the document is scrolled to the top of the view, after the current position is pushed to the pane's navigation history; `Item::navigate` brings a recorded position back, so Zed's Go Back and Go Forward move between them.
 URIs open in the browser.
 

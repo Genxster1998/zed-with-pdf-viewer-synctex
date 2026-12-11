@@ -139,7 +139,7 @@ jobs:
             <key>CFBundleDisplayName</key><string>Zed Dev</string>
             <key>CFBundleExecutable</key><string>zed</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
-            <key>CFBundleIdentifier</key><string>io.github.homoy.zed-with-pdf-viewer-synctex</string>
+            <key>CFBundleIdentifier</key><string>io.github.zed-dev</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>Zed Dev</string>
             <key>CFBundlePackageType</key><string>APPL</string>
@@ -152,7 +152,7 @@ jobs:
             <key>CFBundleURLTypes</key>
             <array>
               <dict>
-                <key>CFBundleURLName</key><string>io.github.homoy.zed-with-pdf-viewer-synctex</string>
+                <key>CFBundleURLName</key><string>io.github.zed-dev</string>
                 <key>CFBundleURLSchemes</key>
                 <array><string>zed</string></array>
               </dict>
