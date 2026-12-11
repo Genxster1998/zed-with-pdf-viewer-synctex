@@ -42,7 +42,7 @@ Notes:
 
 ## Tests
 
-The GitHub Actions workflow [`.github/workflows/build-pdf-viewer.yml`](../../.github/workflows/build-pdf-viewer.yml) tests the PDF viewer and builds the Linux x86_64 and macOS Apple Silicon apps on every push to `pdf-viewer`; the macOS artifact is a "Zed Dev.app" bundle (the fork's bundle identifier, so it installs next to stock Zed) with Pdfium in `Contents/Frameworks`. The visual scenarios and the macOS release DMGs still run on the maintainer's Mac.
+The GitHub Actions workflow [`.github/workflows/build-pdf-viewer.yml`](../../.github/workflows/build-pdf-viewer.yml) tests the PDF viewer and builds the Linux x86_64 and macOS Apple Silicon apps on every push to `pdf-viewer`; the macOS artifact is a "Zed Dev.app" bundle (`io.github.zed-dev`, so it installs next to stock Zed) with Pdfium in `Contents/Frameworks`. The visual scenarios and the macOS release DMGs still run on the maintainer's Mac.
 `script/pdf-viewer/check` runs every check below, and must pass before a push or a release.
 
 | What | Command |
@@ -78,12 +78,12 @@ script/pdf-viewer/bundle-mac -i         # also install into /Applications
 script/pdf-viewer/bundle-mac x86_64-apple-darwin
 ```
 
-The script builds `zed` and `cli` in release mode on the dev channel, bundles them with Zed's fork of `cargo-bundle` under the name "Zed with PDF Viewer (SyncTeX)" and identifier `io.github.homoy.zed-with-pdf-viewer-synctex`, copies Pdfium into `Contents/Frameworks`, adds the same `git` binary official builds ship, signs ad-hoc, and writes `target/pdf-viewer/Zed-with-PDF-Viewer-SyncTeX-<release>-<arch>.dmg`.
+The script builds `zed` and `cli` in release mode on the dev channel, bundles them with Zed's fork of `cargo-bundle` under the name "Zed Dev" and identifier `io.github.zed-dev`, copies Pdfium into `Contents/Frameworks`, adds the same `git` binary official builds ship, signs ad-hoc, and writes `target/pdf-viewer/Zed-with-PDF-Viewer-SyncTeX-<release>-<arch>.dmg`.
 `<release>` is the fork release, such as `1.24.2-pdf.3`, taken from `PDF_VIEWER_RELEASE_TAG` or the release tag on HEAD, and the Zed version when HEAD has no release tag.
 The macOS script and both CI jobs use upstream's `.cargo/bundle-config.toml`, which optimizes the app for size and keeps speed optimizations for crates such as the editor and GPUI. The release builds disable debug info and strip symbols. Linux also uses upstream's LLD safe identical code folding to merge duplicate machine code.
 
 The app is ad-hoc signed and not notarized, because notarization needs a paid Apple Developer account.
-macOS therefore quarantines downloaded copies; users clear it with "Open Anyway" in System Settings, Privacy & Security, or with `xattr -dr com.apple.quarantine "/Applications/Zed with PDF Viewer (SyncTeX).app"`.
+macOS therefore quarantines downloaded copies; users clear it with "Open Anyway" in System Settings, Privacy & Security, or with `xattr -dr com.apple.quarantine "/Applications/Zed Dev.app"`.
 On recent macOS that command fails with "Operation not permitted" until the terminal is allowed under Privacy & Security, App Management, because changing apps in /Applications is protected.
 With a Developer ID, signing and notarizing would follow upstream's `script/bundle-mac`.
 

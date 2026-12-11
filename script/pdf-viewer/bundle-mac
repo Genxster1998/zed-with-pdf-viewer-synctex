@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds "Zed with PDF Viewer (SyncTeX).app" and a DMG for macOS.
+# Builds "Zed Dev.app" and a DMG for macOS.
 #
 # Usage: script/pdf-viewer/bundle-mac [-i] [target-triple]
 #   -i  Also install the app into /Applications.
@@ -18,8 +18,8 @@ set -euo pipefail
 # Parsed as one block so editing this file while it runs can't change what runs.
 {
 
-APP_NAME="Zed with PDF Viewer (SyncTeX)"
-BUNDLE_IDENTIFIER="io.github.homoy.zed-with-pdf-viewer-synctex"
+APP_NAME="Zed Dev"
+BUNDLE_IDENTIFIER="io.github.zed-dev"
 GIT_VERSION="v2.43.3"
 GIT_VERSION_SHA="fa29823"
 

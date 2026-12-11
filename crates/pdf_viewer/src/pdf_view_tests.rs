@@ -877,6 +877,20 @@ async fn clicking_a_link_scrolls_to_its_target_and_going_back_returns(cx: &mut T
     });
     cx.simulate_mouse_move(web_link, None, gpui::Modifiers::none());
     cx.read(|cx| assert!(view.read(cx).link_preview.is_none()));
+    cx.update(|_, cx| {
+        cx.set_global(
+            HoverPreviewSettings::from_json(r#"{"hover_preview":{"enabled":false}}"#)
+                .expect("valid preview settings"),
+        );
+    });
+    cx.simulate_mouse_move(on_link, None, gpui::Modifiers::none());
+    cx.read(|cx| assert!(view.read(cx).link_preview.is_none()));
+    cx.update(|_, cx| {
+        cx.set_global(
+            HoverPreviewSettings::from_json(r#"{"hover_preview":{"width":420,"height":240}}"#)
+                .expect("valid preview settings"),
+        );
+    });
     cx.simulate_mouse_move(on_link, None, gpui::Modifiers::none());
     cx.executor().advance_clock(LINK_PREVIEW_DELAY);
     for _ in 0..200 {
@@ -889,6 +903,14 @@ async fn clicking_a_link_scrolls_to_its_target_and_going_back_returns(cx: &mut T
     cx.read(|cx| {
         assert!(view.read(cx).render_link_preview(cx).is_some());
         assert_eq!(view.read(cx).top_anchor(), Some(before));
+        let preview = view
+            .read(cx)
+            .link_preview
+            .as_ref()
+            .expect("rendered preview");
+        let bitmap = preview.image.as_ref().expect("preview bitmap").size(0);
+        assert_eq!(bitmap.width.0, (420. * preview.raster_scale) as i32);
+        assert_eq!(bitmap.height.0, (240. * preview.raster_scale) as i32);
     });
 
     // Clicking the equation link puts its target, page 2 at 392 points, at the top.

@@ -74,7 +74,7 @@ for index in "${!targets[@]}"; do
     [[ "${architecture}" == aarch64 ]] && architecture=arm64
     mount_point="$(mktemp -d)"
     hdiutil attach -nobrowse -readonly -quiet -mountpoint "${mount_point}" "${dmg}"
-    app="${mount_point}/Zed with PDF Viewer (SyncTeX).app"
+    app="${mount_point}/Zed Dev.app"
     verified=true
     codesign --verify --deep --strict "${app}" || verified=false
     [[ -f "${app}/Contents/Frameworks/libpdfium.dylib" ]] || verified=false
@@ -115,7 +115,7 @@ notes="$(mktemp)"
     echo "Click **Done** on the warning, then click **Open Anyway** in System Settings, Privacy & Security, or run"
     echo
     echo '```'
-    echo 'xattr -dr com.apple.quarantine "/Applications/Zed with PDF Viewer (SyncTeX).app"'
+    echo 'xattr -dr com.apple.quarantine "/Applications/Zed Dev.app"'
     echo '```'
     echo
     echo "If that prints \"Operation not permitted\", allow your terminal under Privacy & Security, App Management, and run it again."
