@@ -73,6 +73,9 @@ export ZED_RELEASE_CHANNEL=dev
 export ZED_REMOTE_SERVER_RELEASE_CHANNEL=stable
 export ZED_BUNDLE=true
 export CARGO_BUNDLE_SKIP_BUILD=true
+SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+export SDKROOT
+export MACOSX_DEPLOYMENT_TARGET=12.0
 export CXXFLAGS="-stdlib=libc++"
 export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-0}"
 export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
@@ -130,6 +133,8 @@ echo "Bundled ${app_path}"
 
 cp "target/${target_triple}/release/zed" "${app_path}/Contents/MacOS/zed"
 cp "target/${target_triple}/release/cli" "${app_path}/Contents/MacOS/cli"
+# Match upstream's final strip step even if Cargo could not strip the binaries.
+xcrun strip -x "${app_path}/Contents/MacOS/zed" "${app_path}/Contents/MacOS/cli"
 if [[ -f crates/zed/resources/Document.icns ]]; then
     cp crates/zed/resources/Document.icns "${app_path}/Contents/Resources/Document.icns"
 fi
@@ -148,15 +153,14 @@ curl --fail --silent --show-error --location \
     | tar -xz -C "${git_dir}" bin/git
 mv "${git_dir}/bin/git" "${app_path}/Contents/MacOS/git"
 rm -rf "${git_dir}"
-du -h "${app_path}/Contents/MacOS/"* "${app_path}/Contents/Frameworks/libpdfium.dylib"
-du -sh "${app_path}"
-
 echo "Signing (ad-hoc)"
 entitlements="$(mktemp)"
 sed '/com.apple.developer.associated-domains/,+1d' crates/zed/resources/zed.entitlements > "${entitlements}"
 codesign --force --deep --entitlements "${entitlements}" --sign - "${app_path}"
 rm -f "${entitlements}"
 codesign --verify --deep --strict "${app_path}"
+stat -f '%z bytes %N' "${app_path}/Contents/MacOS/"* "${app_path}/Contents/Frameworks/libpdfium.dylib"
+find "${app_path}" -type f -exec stat -f '%z' {} + | awk '{ total += $1 } END { printf "%.0f bytes across bundle files\n", total }'
 
 # Name the DMG after the fork release (v1.24.2-pdf.3 -> 1.24.2-pdf.3) so downloads of
 # different releases of one Zed version can be told apart. script/pdf-viewer/release
@@ -182,6 +186,7 @@ else
 fi
 rm -rf "${dmg_source}"
 echo "Created ${output_dir}/${dmg_name}"
+stat -f '%z bytes %N' "${output_dir}/${dmg_name}"
 
 if [[ "${install}" == true ]]; then
     destination="/Applications/${APP_NAME}.app"

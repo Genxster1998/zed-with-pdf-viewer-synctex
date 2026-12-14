@@ -81,6 +81,7 @@ script/pdf-viewer/bundle-mac x86_64-apple-darwin
 The script builds `zed` and `cli` in release mode on the dev channel, bundles them with Zed's fork of `cargo-bundle` under the name "Zed Dev" and identifier `io.github.zed-dev`, copies Pdfium into `Contents/Frameworks`, adds the same `git` binary official builds ship, signs ad-hoc, and writes `target/pdf-viewer/Zed-with-PDF-Viewer-SyncTeX-<release>-<arch>.dmg`.
 `<release>` is the fork release, such as `1.24.2-pdf.3`, taken from `PDF_VIEWER_RELEASE_TAG` or the release tag on HEAD, and the Zed version when HEAD has no release tag.
 The macOS script and both CI jobs use upstream's `.cargo/bundle-config.toml`, which optimizes the app for size and keeps speed optimizations for crates such as the editor and GPUI. The release builds disable debug info and strip symbols. Linux also uses upstream's LLD safe identical code folding to merge duplicate machine code.
+On macOS, the packaging steps run Apple's `strip -x` on the copied executables before signing, as upstream does. Both print exact file sizes for the editor, CLI and Pdfium. Compare the same architecture and file type when measuring against an official build.
 
 The app is ad-hoc signed and not notarized, because notarization needs a paid Apple Developer account.
 macOS therefore quarantines downloaded copies; users clear it with "Open Anyway" in System Settings, Privacy & Security, or with `xattr -dr com.apple.quarantine "/Applications/Zed Dev.app"`.

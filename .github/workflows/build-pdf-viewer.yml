@@ -90,6 +90,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 180
     env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
       # The workspace release profile keeps limited debuginfo; artifacts don't
       # need it, and dropping it shrinks the binary and speeds up linking.
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -111,6 +113,8 @@ jobs:
 
       - name: Build Zed
         run: |
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export SDKROOT
           cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
           cargo --config .cargo/bundle-config.toml build --release --package cli --bin cli
 
@@ -121,8 +125,9 @@ jobs:
           mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Frameworks" "${app}/Contents/Resources"
           cp target/release/zed "${app}/Contents/MacOS/zed"
           cp target/release/cli "${app}/Contents/MacOS/cli"
+          xcrun strip -x "${app}/Contents/MacOS/zed" "${app}/Contents/MacOS/cli"
           cp "${HOME}/.local/share/kkpdf-zed/lib/libpdfium.dylib" "${app}/Contents/Frameworks/"
-          cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" "${app}/Contents/Frameworks/" 2>/dev/null || true
+          cp "${HOME}/.local/share/kkpdf-zed/lib/PDFIUM_LICENSE" "${app}/Contents/Resources/" 2>/dev/null || true
           iconset="$(mktemp -d)/AppIcon.iconset"
           mkdir -p "${iconset}"
           for size in 16 32 64 128 256 512; do
@@ -145,7 +150,7 @@ jobs:
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${version}</string>
             <key>CFBundleVersion</key><string>${version}</string>
-            <key>LSMinimumSystemVersion</key><string>10.15.7</string>
+            <key>LSMinimumSystemVersion</key><string>${MACOSX_DEPLOYMENT_TARGET}</string>
             <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
             <key>NSHighResolutionCapable</key><true/>
             <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
@@ -161,9 +166,11 @@ jobs:
           </plist>
           PLIST
           plutil -lint "${app}/Contents/Info.plist"
+          codesign --force --deep --sign - "${app}"
+          codesign --verify --deep --strict "${app}"
           tar --create --gzip --file zed-pdf-viewer-macos-arm64.tar.gz "${app}"
-          du -h "${app}/Contents/MacOS/"* "${app}/Contents/Frameworks/libpdfium.dylib"
-          du -sh "${app}" zed-pdf-viewer-macos-arm64.tar.gz
+          stat -f '%z bytes %N' "${app}/Contents/MacOS/"* "${app}/Contents/Frameworks/libpdfium.dylib" zed-pdf-viewer-macos-arm64.tar.gz
+          find "${app}" -type f -exec stat -f '%z' {} + | awk '{ total += $1 } END { printf "%.0f bytes across bundle files\n", total }'
 
       - uses: actions/upload-artifact@v4
         with:
