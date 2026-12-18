@@ -1560,7 +1560,7 @@ impl PdfView {
         let width =
             ((f32::from(viewport.width) - 24.).min(settings.width as f32) * scale).round() as u32;
         let height =
-            ((f32::from(viewport.height) - 64.).min(settings.height as f32) * scale).round() as u32;
+            ((f32::from(viewport.height) - 24.).min(settings.height as f32) * scale).round() as u32;
         let width = width.min(page_width);
         let height = height.min(page_height);
         let request = TileRequest {
@@ -1579,12 +1579,16 @@ impl PdfView {
                 let (sender, receiver) = oneshot::channel();
                 let _ticket = worker.render(request, move |result| drop(sender.send(result)));
                 let image = receiver.await??;
+                let image = cx
+                    .background_executor()
+                    .spawn(async move { trim_link_preview(image, scale).map(Arc::new) })
+                    .await;
                 view.update_in(cx, |view, _, cx| {
                     if let Some(preview) = view.link_preview.as_mut()
                         && preview.target == target
                         && preview.settings == HoverPreviewSettings::get(cx)
                     {
-                        preview.image = render_image(image).map(Arc::new);
+                        preview.image = image;
                         cx.notify();
                     }
                 })
@@ -1630,26 +1634,33 @@ impl PdfView {
         let size = image.size(0);
         let width = px(size.width.0 as f32 / preview.raster_scale);
         let height = px(size.height.0 as f32 / preview.raster_scale);
-        let colors = cx.theme().colors();
-        let card = v_flex()
+        let card = div()
+            .relative()
             .w(width)
+            .h(height)
             .rounded_md()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
             .shadow_md()
             .overflow_hidden()
             .child(
-                div().px_2().py_1().child(
-                    Label::new(format!("Page {}", preview.target.page_index + 1))
-                        .size(LabelSize::Small),
-                ),
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain),
             )
             .child(
-                img(ImageSource::Render(image))
-                    .w_full()
-                    .h(height)
-                    .object_fit(gpui::ObjectFit::Contain),
+                div()
+                    .absolute()
+                    .bottom(px(4.))
+                    .right(px(4.))
+                    .rounded_full()
+                    .bg(hsla(0., 0., 0.1, 0.76))
+                    .px_2()
+                    .py(px(2.))
+                    .child(
+                        Label::new(format!("Page {}", preview.target.page_index + 1))
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .color(Color::Custom(hsla(0., 0., 1., 1.))),
+                    ),
             );
         Some(
             gpui::deferred(
@@ -2471,6 +2482,33 @@ fn render_image(tile: RenderedTile) -> Option<RenderImage> {
     // GPUI treats image bytes as BGRA, which is what the worker produces.
     let buffer = RgbaImage::from_raw(tile.width, tile.height, tile.bgra)?;
     Some(RenderImage::new(smallvec![Frame::new(buffer)]))
+}
+
+fn trim_link_preview(tile: RenderedTile, scale: f32) -> Option<RenderImage> {
+    let image = RgbaImage::from_raw(tile.width, tile.height, tile.bgra)?;
+    // Leave room for the page label when the only marks are at the far edge.
+    let max_left = tile.width.saturating_sub((84. * scale).ceil() as u32);
+    let max_top = tile.height.saturating_sub((24. * scale).ceil() as u32);
+    let mut left = max_left;
+    let mut top = None;
+    for (row, mut pixels) in image.rows().enumerate() {
+        // Pdfium clears the tile to white. BGRA channel order doesn't matter here.
+        if let Some(column) = pixels.position(|pixel| pixel.0[..3] != [255; 3]) {
+            top.get_or_insert((row as u32).min(max_top));
+            left = left.min(column as u32);
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    let image = match top {
+        Some(top) if top > 0 || left > 0 => {
+            image::imageops::crop_imm(&image, left, top, tile.width - left, tile.height - top)
+                .to_image()
+        }
+        _ => image,
+    };
+    Some(RenderImage::new(smallvec![Frame::new(image)]))
 }
 
 fn snap_point(position: Point<Pixels>, scale_factor: f32) -> Point<Pixels> {

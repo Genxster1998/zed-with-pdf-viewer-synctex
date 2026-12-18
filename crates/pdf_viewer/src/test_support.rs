@@ -176,7 +176,7 @@ pub fn annotated_pdf() -> Vec<u8> {
 /// a web link, and a link to a page without a position. The last page's media box
 /// starts at y = 100, so its coordinates are offset.
 ///
-/// Objects: 1 catalog, 2 pages, 3 contents, 4..6 pages, 7..10 links, 11 named destinations.
+/// Objects: 1 catalog, 2 pages, 3 contents, 4..6 pages, 7..10 links, 11 named destinations, 12 target contents.
 pub fn linked_pdf() -> Vec<u8> {
     let objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R /Names << /Dests 11 0 R >> >>".to_vec(),
@@ -185,7 +185,7 @@ pub fn linked_pdf() -> Vec<u8> {
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R \
            /Annots [7 0 R 8 0 R 9 0 R] >>"
             .to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 12 0 R >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 100 612 892] /Contents 3 0 R \
            /Annots [10 0 R] >>"
             .to_vec(),
@@ -202,6 +202,7 @@ pub fn linked_pdf() -> Vec<u8> {
            /Dest [4 0 R /XYZ null null null] >>"
             .to_vec(),
         b"<< /Names [(equation.1) [5 0 R /XYZ 72 400 null]] >>".to_vec(),
+        stream("", b"0 0 0 rg 72 380 468 15 re f\n"),
     ];
     assemble(&objects)
 }

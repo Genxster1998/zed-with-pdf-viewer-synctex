@@ -8,7 +8,7 @@ use futures::StreamExt as _;
 use gpui::{Entity, TestAppContext, VisualTestContext, point, px, size};
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::LanguageRegistry;
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use project::{Project, ProjectPath};
 use remote::RemoteClient;
 use remote_server::{HeadlessAppState, HeadlessProject};
@@ -442,12 +442,14 @@ async fn remote_project(
     let (options, server_session, _) = RemoteClient::fake_server(cx, server_cx);
     server_cx.update(HeadlessProject::init);
     let headless = server_cx.new(|cx| {
+        let managed_resources =
+            HeadlessProject::create_managed_resources(server_session.clone(), cx);
         HeadlessProject::new(
             HeadlessAppState {
                 session: server_session,
                 fs: server_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources,
                 languages: Arc::new(LanguageRegistry::new(cx.background_executor().clone())),
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -466,6 +468,7 @@ async fn remote_project(
         )
     });
     let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+    let managed_resources = cx.new(|_| ManagedResourceStore::default());
     let languages = Arc::new(LanguageRegistry::test(cx.executor()));
     let client_fs = FakeFs::new(cx.executor());
     cx.update(|cx| Project::init(&client, cx));
@@ -473,7 +476,7 @@ async fn remote_project(
         Project::remote(
             remote_client,
             client,
-            NodeRuntime::unavailable(),
+            managed_resources,
             user_store,
             languages,
             client_fs,
@@ -909,8 +912,9 @@ async fn clicking_a_link_scrolls_to_its_target_and_going_back_returns(cx: &mut T
             .as_ref()
             .expect("rendered preview");
         let bitmap = preview.image.as_ref().expect("preview bitmap").size(0);
-        assert_eq!(bitmap.width.0, (420. * preview.raster_scale) as i32);
-        assert_eq!(bitmap.height.0, (240. * preview.raster_scale) as i32);
+        // The target rectangle starts 5 points below the link destination.
+        assert!((bitmap.width.0 as f32 / preview.raster_scale - (420. - 28.)).abs() <= 1.);
+        assert!((bitmap.height.0 as f32 / preview.raster_scale - (240. - 33.)).abs() <= 1.);
     });
 
     // Clicking the equation link puts its target, page 2 at 392 points, at the top.
