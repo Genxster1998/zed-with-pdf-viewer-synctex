@@ -12,19 +12,28 @@ pub struct PdfViewerDb(ThreadSafeConnection);
 impl Domain for PdfViewerDb {
     const NAME: &str = stringify!(PdfViewerDb);
 
-    const MIGRATIONS: &[&str] = &[sql!(
-        CREATE TABLE pdf_viewers (
-            workspace_id INTEGER,
-            item_id INTEGER UNIQUE,
+    const MIGRATIONS: &[&str] = &[
+        sql!(
+            CREATE TABLE pdf_viewers (
+                workspace_id INTEGER,
+                item_id INTEGER UNIQUE,
 
-            pdf_path BLOB,
-            view_state TEXT,
+                pdf_path BLOB,
+                view_state TEXT,
 
-            PRIMARY KEY(workspace_id, item_id),
-            FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-            ON DELETE CASCADE
-        ) STRICT;
-    )];
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        ),
+        sql!(
+            CREATE TABLE pdf_path_states (
+                pdf_path BLOB PRIMARY KEY,
+                view_state TEXT,
+                updated_at INTEGER
+            ) STRICT;
+        ),
+    ];
 }
 
 db::static_connection!(PdfViewerDb, [WorkspaceDb]);
@@ -47,6 +56,36 @@ impl PdfViewerDb {
             SELECT pdf_path, view_state
             FROM pdf_viewers
             WHERE item_id = ? AND workspace_id = ?
+        }
+    }
+
+    query! {
+        pub async fn save_path_state(
+            pdf_path: PathBuf,
+            view_state: String
+        ) -> Result<()> {
+            INSERT OR REPLACE INTO pdf_path_states(pdf_path, view_state, updated_at)
+            VALUES (?, ?, CAST(strftime('%s', 'now') AS INTEGER))
+        }
+    }
+
+    query! {
+        pub fn get_path_state(pdf_path: PathBuf) -> Result<Option<String>> {
+            SELECT view_state
+            FROM pdf_path_states
+            WHERE pdf_path = ?
+        }
+    }
+
+    query! {
+        pub async fn prune_path_states() -> Result<()> {
+            DELETE FROM pdf_path_states
+            WHERE pdf_path NOT IN (
+                SELECT pdf_path
+                FROM pdf_path_states
+                ORDER BY updated_at DESC
+                LIMIT 200
+            )
         }
     }
 }

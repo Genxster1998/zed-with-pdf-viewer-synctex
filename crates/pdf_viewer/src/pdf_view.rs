@@ -515,14 +515,25 @@ impl PdfView {
             }
         })
         .detach();
-        cx.on_release_in(window, |this, window, _| {
+        cx.on_release_in(window, |this, window, cx| {
+            if this.layout.is_some()
+                && let Some(view_state) = serde_json::to_string(&this.serialized_state()).log_err()
+            {
+                let pdf_path = this.pdf_item.read(cx).path_on_host(cx);
+                let db = PdfViewerDb::global(cx);
+                cx.background_spawn(async move {
+                    db.save_path_state(pdf_path, view_state).await.log_err();
+                    db.prune_path_states().await.log_err();
+                })
+                .detach();
+            }
             this.tiles.clear(window);
             this.release_thumbnails(window);
             this.release_link_preview(window);
         })
         .detach();
 
-        Self {
+        let mut this = Self {
             pdf_item,
             project,
             focus_handle: cx.focus_handle(),
@@ -557,7 +568,17 @@ impl PdfView {
             texts: PageTexts::default(),
             selection: None,
             selection_drag: None,
+        };
+        let pdf_path = this.pdf_item.read(cx).path_on_host(cx);
+        if let Some(view_state) = PdfViewerDb::global(cx)
+            .get_path_state(pdf_path)
+            .log_err()
+            .flatten()
+            && let Some(state) = serde_json::from_str::<SerializedViewState>(&view_state).log_err()
+        {
+            this.restore_state(state, cx);
         }
+        this
     }
 
     /// Absolute path of the PDF on the machine that has it, which is a remote machine
@@ -3560,6 +3581,9 @@ impl SerializableItem for PdfView {
         let view_state = serde_json::to_string(&self.serialized_state()).log_err()?;
         let db = PdfViewerDb::global(cx);
         Some(cx.background_spawn(async move {
+            db.save_path_state(pdf_path.clone(), view_state.clone())
+                .await?;
+            db.prune_path_states().await?;
             db.save_pdf(item_id, workspace_id, pdf_path, view_state)
                 .await
         }))
