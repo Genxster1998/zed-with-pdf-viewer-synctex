@@ -1,6 +1,38 @@
 use std::{collections::HashMap, ops::Range};
 
 pub(crate) const MAX_CITATIONS: usize = 5_000;
+pub(crate) const MAX_ENVIRONMENTS: usize = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvironmentKind {
+    Table,
+    Figure,
+    Tikz,
+    Algorithm,
+    Listing,
+}
+
+impl EnvironmentKind {
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Table => "Table",
+            Self::Figure => "Figure",
+            Self::Tikz => "TikZ",
+            Self::Algorithm => "Algorithm",
+            Self::Listing => "Listing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoldableEnvironment {
+    pub range: Range<usize>,
+    pub kind: EnvironmentKind,
+    pub caption: Option<String>,
+    pub label: Option<String>,
+    pub line_count: usize,
+    pub depth: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CitationKind {
@@ -154,6 +186,325 @@ fn citation_kind(name: &str) -> Option<CitationKind> {
         "citealt" | "citealp" | "Citealt" | "Citealp" => Some(CitationKind::Alt),
         _ => None,
     }
+}
+
+pub(crate) fn parse_foldable_environments(text: &str) -> Vec<FoldableEnvironment> {
+    let mut stack: Vec<(String, usize, Option<EnvironmentKind>, usize)> = Vec::new();
+    let mut environments = Vec::new();
+    let mut cursor = 0;
+    let mut verbatim_end: Option<&'static str> = None;
+
+    while cursor < text.len() && environments.len() < MAX_ENVIRONMENTS {
+        if let Some(closing) = verbatim_end {
+            match text[cursor..].find(closing) {
+                Some(found) => {
+                    cursor += found + closing.len();
+                    verbatim_end = None;
+                }
+                None => break,
+            }
+            continue;
+        }
+
+        let Some(relative) = text[cursor..].find(['%', '\\']) else {
+            break;
+        };
+        let start = cursor + relative;
+        let slice = &text[start..];
+
+        if slice.starts_with('%') {
+            cursor = slice
+                .find('\n')
+                .map_or(text.len(), |newline| start + newline + 1);
+            continue;
+        }
+
+        let after_slash = &slice[1..];
+        let name_len = after_slash
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_len == 0 {
+            let step = after_slash.chars().next().map_or(0, char::len_utf8);
+            cursor = start + 1 + step;
+            continue;
+        }
+
+        let name = &after_slash[..name_len];
+        let position = start + 1 + name_len;
+
+        if name == "begin"
+            && let Some((env_raw, env_end)) = read_group(text, position, '{', '}')
+        {
+            let env_name = env_raw.trim();
+            let kind = foldable_environment_kind(env_name);
+            if matches!(env_name, "verbatim" | "verbatim*" | "Verbatim" | "comment") {
+                verbatim_end = verbatim_closer(env_name);
+            } else if matches!(env_name, "lstlisting" | "minted") {
+                // Scan straight to the matching \end{...} so code inside cannot
+                // confuse the nesting stack.
+                let closing = if env_name == "lstlisting" {
+                    "\\end{lstlisting}"
+                } else {
+                    "\\end{minted}"
+                };
+                if let Some(found) = text[env_end..].find(closing) {
+                    let end = env_end + found + closing.len();
+                    let body = &text[env_end..env_end + found];
+                    let line_count = text[start..end].bytes().filter(|&b| b == b'\n').count() + 1;
+                    let caption = extract_first_command_arg(body, "caption")
+                        .or_else(|| extract_kv_caption(&text[env_end..env_end + found.min(256)]));
+                    let label = extract_first_command_arg(body, "label");
+                    environments.push(FoldableEnvironment {
+                        range: start..end,
+                        kind: EnvironmentKind::Listing,
+                        caption,
+                        label,
+                        line_count,
+                        depth: stack.len(),
+                    });
+                    cursor = end;
+                    continue;
+                }
+            } else {
+                stack.push((env_name.to_owned(), start, kind, env_end));
+            }
+            cursor = env_end;
+            continue;
+        }
+
+        if name == "end"
+            && let Some((env_raw, env_end)) = read_group(text, position, '{', '}')
+        {
+            let env_name = env_raw.trim();
+            if let Some(match_index) = stack
+                .iter()
+                .rposition(|(open_name, _, _, _)| open_name == env_name)
+            {
+                let (_, open_start, kind, body_start) = stack.remove(match_index);
+                stack.truncate(match_index);
+                if let Some(kind) = kind {
+                    let body = &text[body_start..start];
+                    let line_count =
+                        text[open_start..env_end].bytes().filter(|&b| b == b'\n').count() + 1;
+                    let (caption, label) = extract_caption_and_label(body);
+                    environments.push(FoldableEnvironment {
+                        range: open_start..env_end,
+                        kind,
+                        caption,
+                        label,
+                        line_count,
+                        depth: stack.len(),
+                    });
+                }
+            }
+            cursor = env_end;
+            continue;
+        }
+
+        cursor = position;
+    }
+
+    environments.sort_by_key(|env| (env.range.start, std::cmp::Reverse(env.range.end)));
+    environments
+}
+
+pub(crate) fn outermost_environments(
+    environments: &[FoldableEnvironment],
+) -> Vec<FoldableEnvironment> {
+    let mut selected: Vec<FoldableEnvironment> = Vec::new();
+    let mut last_end = 0usize;
+    for env in environments {
+        if env.range.start >= last_end {
+            last_end = env.range.end;
+            selected.push(env.clone());
+        }
+    }
+    selected
+}
+
+pub(crate) fn format_environment_label(
+    environment: &FoldableEnvironment,
+    show_line_count: bool,
+) -> String {
+    let mut text = format!("▸ {}", environment.kind.display_name());
+    if let Some(caption) = &environment.caption {
+        text.push_str(": ");
+        text.push_str(&truncate_label(caption, 60));
+    } else if let Some(label) = &environment.label {
+        text.push_str(": ");
+        text.push_str(&truncate_label(label, 48));
+    }
+    if show_line_count && environment.line_count > 1 {
+        text.push_str(&format!(" ({} lines)", environment.line_count));
+    }
+    text
+}
+
+fn foldable_environment_kind(name: &str) -> Option<EnvironmentKind> {
+    match name {
+        "table" | "table*" | "longtable" | "sidewaystable" => Some(EnvironmentKind::Table),
+        "figure" | "figure*" | "sidewaysfigure" => Some(EnvironmentKind::Figure),
+        "tikzpicture" => Some(EnvironmentKind::Tikz),
+        "algorithm" | "algorithm*" => Some(EnvironmentKind::Algorithm),
+        "lstlisting" | "minted" => Some(EnvironmentKind::Listing),
+        _ => None,
+    }
+}
+
+fn extract_caption_and_label(body: &str) -> (Option<String>, Option<String>) {
+    let mut caption = None;
+    let mut label = None;
+    let mut cursor = 0;
+
+    while cursor < body.len() && (caption.is_none() || label.is_none()) {
+        let Some(relative) = body[cursor..].find(['%', '\\']) else {
+            break;
+        };
+        let start = cursor + relative;
+        let slice = &body[start..];
+
+        if slice.starts_with('%') {
+            cursor = slice
+                .find('\n')
+                .map_or(body.len(), |newline| start + newline + 1);
+            continue;
+        }
+
+        let after_slash = &slice[1..];
+        let name_len = after_slash
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_len == 0 {
+            let step = after_slash.chars().next().map_or(0, char::len_utf8);
+            cursor = start + 1 + step;
+            continue;
+        }
+
+        let name = &after_slash[..name_len];
+        let mut position = start + 1 + name_len;
+        if body[position..].starts_with('*') {
+            position += 1;
+        }
+
+        if name == "caption" && caption.is_none() {
+            if let Some((_, after_opt)) = read_group(body, position, '[', ']') {
+                position = after_opt;
+            }
+            if let Some((raw, end)) = read_group(body, position, '{', '}') {
+                let cleaned = clean_caption_text(raw);
+                if !cleaned.is_empty() {
+                    caption = Some(cleaned);
+                }
+                cursor = end;
+                continue;
+            }
+        } else if name == "label" && label.is_none() {
+            if let Some((raw, end)) = read_group(body, position, '{', '}') {
+                let cleaned = clean_bib_text(raw);
+                if !cleaned.is_empty() {
+                    label = Some(cleaned);
+                }
+                cursor = end;
+                continue;
+            }
+        }
+
+        cursor = position;
+    }
+
+    (caption, label)
+}
+
+fn extract_first_command_arg(body: &str, command: &str) -> Option<String> {
+    let (caption, label) = extract_caption_and_label(body);
+    match command {
+        "caption" => caption,
+        "label" => label,
+        _ => None,
+    }
+}
+
+fn extract_kv_caption(prefix: &str) -> Option<String> {
+    let trimmed = skip_ws(prefix, 0);
+    let (opts, _) = read_balanced(prefix, trimmed, '[', ']')?;
+    let idx = opts.find("caption")?;
+    let after = skip_ws(opts, idx + "caption".len());
+    if !opts[after..].starts_with('=') {
+        return None;
+    }
+    let val_start = skip_ws(opts, after + 1);
+    let raw = if opts[val_start..].starts_with('{') {
+        read_balanced(opts, val_start, '{', '}')?.0
+    } else {
+        let len = opts[val_start..].find(',').unwrap_or(opts.len() - val_start);
+        &opts[val_start..val_start + len]
+    };
+    let cleaned = clean_bib_text(raw);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected.trim_end())
+    } else {
+        collected
+    }
+}
+
+fn clean_caption_text(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let Some(relative) = raw[cursor..].find('\\') else {
+            stripped.push_str(&raw[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        stripped.push_str(&raw[cursor..start]);
+        let after_slash = &raw[start + 1..];
+        let name_len = after_slash
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_len == 0 {
+            if let Some(ch) = after_slash.chars().next() {
+                stripped.push(ch);
+                cursor = start + 1 + ch.len_utf8();
+            } else {
+                cursor = raw.len();
+            }
+            continue;
+        }
+        let name = &after_slash[..name_len];
+        let mut position = start + 1 + name_len;
+        if matches!(
+            name,
+            "textbf"
+                | "textit"
+                | "emph"
+                | "texttt"
+                | "textrm"
+                | "textsf"
+                | "textsc"
+                | "underline"
+                | "mbox"
+                | "caption"
+        ) {
+            cursor = position;
+        } else {
+            if name == "label"
+                && let Some((_, end)) = read_group(raw, position, '{', '}')
+            {
+                position = end;
+            }
+            cursor = position;
+        }
+    }
+    clean_bib_text(&stripped)
 }
 
 pub(crate) fn parse_bibliography_paths(text: &str) -> Vec<String> {
@@ -1083,5 +1434,55 @@ mod tests {
             parse_includes(tex),
             vec!["chapters/intro", "chapters/methods"]
         );
+    }
+
+    #[test]
+    fn parses_foldable_environments_and_labels() {
+        let tex = r#"
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \node at (0.5,0.5) {Hello};
+  \end{tikzpicture}
+  \caption[Short]{Architecture \textbf{overview} diagram}
+  \label{fig:arch}
+\end{figure}
+\begin{table*}
+  \begin{tabular}{cc}
+    A & B \\
+  \end{tabular}
+  \caption{Benchmark results}
+\end{table*}
+% \begin{figure}\end{figure}
+\begin{lstlisting}[caption={Sample code}]
+\begin{figure}
+\end{lstlisting}
+"#;
+        let envs = parse_foldable_environments(tex);
+        assert_eq!(envs.len(), 4);
+        assert_eq!(envs[0].kind, EnvironmentKind::Figure);
+        assert_eq!(
+            format_environment_label(&envs[0], true),
+            "▸ Figure: Architecture overview diagram (9 lines)"
+        );
+        assert_eq!(envs[1].kind, EnvironmentKind::Tikz);
+        assert_eq!(format_environment_label(&envs[1], true), "▸ TikZ (4 lines)");
+        assert_eq!(envs[2].kind, EnvironmentKind::Table);
+        assert_eq!(
+            format_environment_label(&envs[2], false),
+            "▸ Table: Benchmark results"
+        );
+        assert_eq!(envs[3].kind, EnvironmentKind::Listing);
+        assert_eq!(
+            format_environment_label(&envs[3], true),
+            "▸ Listing: Sample code (3 lines)"
+        );
+
+        let outer = outermost_environments(&envs);
+        assert_eq!(outer.len(), 3);
+        assert_eq!(outer[0].kind, EnvironmentKind::Figure);
+        assert_eq!(outer[1].kind, EnvironmentKind::Table);
+        assert_eq!(outer[2].kind, EnvironmentKind::Listing);
     }
 }

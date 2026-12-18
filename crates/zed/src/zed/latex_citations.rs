@@ -27,8 +27,8 @@ use util::{ResultExt as _, paths::normalize_lexically};
 use workspace::Workspace;
 
 use self::parser::{
-    BibEntry, format_citation, parse_aux_bibcites, parse_bibliography_paths, parse_bibtex,
-    parse_citations,
+    BibEntry, format_citation, format_environment_label, outermost_environments, parse_aux_bibcites,
+    parse_bibliography_paths, parse_bibtex, parse_citations, parse_foldable_environments,
 };
 use super::latex::{MAX_SOURCE_BYTES, UPDATE_DELAY, read_source, resolve_root, source_path};
 
@@ -41,6 +41,14 @@ actions!(
         ToggleCitationPill,
         /// Toggle numeric citation formatting when .aux \bibcite labels exist.
         ToggleNumericCitations,
+        /// Toggle folding of LaTeX tables, figures, and TikZ diagrams with caption labels.
+        ToggleEnvironmentFolds,
+        /// Fold the LaTeX table, figure, or TikZ environment at the cursor with a caption label.
+        FoldEnvironmentAtCursor,
+        /// Toggle translucent pill backgrounds on folded LaTeX environment labels.
+        ToggleEnvironmentFoldPill,
+        /// Toggle line counts on folded LaTeX environment labels.
+        ToggleEnvironmentFoldLineCount,
     ]
 );
 
@@ -48,6 +56,7 @@ const SETTINGS_KEY: &str = "latex_citation_settings";
 const MAX_SUPPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 struct LatexCitationFold;
+struct LatexEnvironmentFold;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -55,6 +64,9 @@ pub(super) struct CitationSettings {
     pub conceal_citations: bool,
     pub citation_pill: bool,
     pub numeric_citations: bool,
+    pub fold_environments: bool,
+    pub fold_env_pill: bool,
+    pub fold_env_line_count: bool,
 }
 
 impl Default for CitationSettings {
@@ -63,6 +75,9 @@ impl Default for CitationSettings {
             conceal_citations: true,
             citation_pill: true,
             numeric_citations: false,
+            fold_environments: false,
+            fold_env_pill: true,
+            fold_env_line_count: true,
         }
     }
 }
@@ -105,6 +120,13 @@ struct RenderedCitation {
     pill: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderedEnvironmentFold {
+    range: Range<usize>,
+    label: SharedString,
+    pill: bool,
+}
+
 pub(super) struct LatexCitations {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
@@ -114,7 +136,9 @@ pub(super) struct LatexCitations {
     bib_cache: HashMap<PathBuf, (MTime, HashMap<String, BibEntry>)>,
     aux_cache: HashMap<PathBuf, (MTime, HashMap<String, String>)>,
     last_applied: Vec<RenderedCitation>,
+    last_env_applied: Vec<RenderedEnvironmentFold>,
     refresh_task: Option<Task<()>>,
+    env_refresh_task: Option<Task<()>>,
 }
 
 impl LatexCitations {
@@ -139,7 +163,9 @@ impl LatexCitations {
                 bib_cache: HashMap::new(),
                 aux_cache: HashMap::new(),
                 last_applied: Vec::new(),
+                last_env_applied: Vec::new(),
                 refresh_task: None,
+                env_refresh_task: None,
             };
             cx.subscribe_in(
                 &workspace_handle,
@@ -185,6 +211,46 @@ impl LatexCitations {
                 .update(cx, |this, cx| this.schedule_refresh(false, cx))
                 .log_err();
         });
+
+        let toggle_env_folds = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleEnvironmentFolds, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.fold_environments = !settings.fold_environments;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_env_folds
+                .update(cx, |this, cx| this.schedule_env_refresh(false, true, cx))
+                .log_err();
+        });
+
+        let fold_env_at_cursor = controller.downgrade();
+        workspace.register_action(move |_, _: &FoldEnvironmentAtCursor, _, cx| {
+            fold_env_at_cursor
+                .update(cx, |this, cx| this.fold_environment_at_cursor(cx))
+                .log_err();
+        });
+
+        let toggle_env_pill = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleEnvironmentFoldPill, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.fold_env_pill = !settings.fold_env_pill;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_env_pill
+                .update(cx, |this, cx| this.schedule_env_refresh(false, true, cx))
+                .log_err();
+        });
+
+        let toggle_env_lines = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleEnvironmentFoldLineCount, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.fold_env_line_count = !settings.fold_env_line_count;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_env_lines
+                .update(cx, |this, cx| this.schedule_env_refresh(false, true, cx))
+                .log_err();
+        });
     }
 
     fn sync_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,7 +266,9 @@ impl LatexCitations {
             self.active_source = None;
             self._editor_subscription = None;
             self.last_applied.clear();
+            self.last_env_applied.clear();
             self.refresh_task = None;
+            self.env_refresh_task = None;
             return;
         };
 
@@ -213,12 +281,14 @@ impl LatexCitations {
         self.active_editor = Some(editor.clone());
         self.active_source = Some(source);
         self.last_applied.clear();
+        self.last_env_applied.clear();
         self._editor_subscription = Some(cx.subscribe_in(
             &editor,
             window,
             |this, _, event, _, cx| match event {
                 EditorEvent::BufferEdited | EditorEvent::Saved => {
                     this.schedule_refresh(true, cx);
+                    this.schedule_env_refresh(true, false, cx);
                 }
                 EditorEvent::SelectionsChanged { local: true } => {
                     this.schedule_refresh(false, cx);
@@ -227,6 +297,119 @@ impl LatexCitations {
             },
         ));
         self.schedule_refresh(false, cx);
+        self.schedule_env_refresh(false, false, cx);
+    }
+
+    fn schedule_env_refresh(&mut self, debounce: bool, include_cursor: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor.clone() else {
+            return;
+        };
+
+        let settings = CitationSettings::get(cx);
+        if !settings.fold_environments {
+            self.env_refresh_task = None;
+            clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
+            self.last_env_applied.clear();
+            return;
+        }
+
+        self.env_refresh_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(UPDATE_DELAY).await;
+            }
+
+            let (text, selections) = editor.read_with(cx, |editor, cx| {
+                let buffer = editor.buffer().read(cx).snapshot(cx);
+                if buffer.len().0 > MAX_SOURCE_BYTES {
+                    return (None, Vec::new());
+                }
+                let text = buffer.text();
+                let selections = editor
+                    .selections
+                    .disjoint_anchor_ranges()
+                    .map(|range| {
+                        let start = range.start.to_offset(&buffer).0;
+                        let end = range.end.to_offset(&buffer).0;
+                        start.min(end)..start.max(end)
+                    })
+                    .collect::<Vec<_>>();
+                (Some(text), selections)
+            });
+
+            let Some(text) = text else {
+                return;
+            };
+            let text_len = text.len();
+            let pill = settings.fold_env_pill;
+            let show_line_count = settings.fold_env_line_count;
+
+            let rendered = cx
+                .background_spawn(async move {
+                    let envs = parse_foldable_environments(&text);
+                    outermost_environments(&envs)
+                        .into_iter()
+                        .filter(|env| {
+                            include_cursor
+                                || !selections.iter().any(|selection| {
+                                    selection.start <= env.range.end
+                                        && selection.end >= env.range.start
+                                })
+                        })
+                        .map(|env| RenderedEnvironmentFold {
+                            label: format_environment_label(&env, show_line_count).into(),
+                            range: env.range,
+                            pill,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.active_editor.as_ref() != Some(&editor) {
+                    return;
+                }
+                if this.last_env_applied == rendered {
+                    return;
+                }
+                if apply_environment_folds(&editor, text_len, &rendered, true, cx) {
+                    this.last_env_applied = rendered;
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    fn fold_environment_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor.clone() else {
+            return;
+        };
+        let settings = CitationSettings::get(cx);
+        let (text, cursor_offset) = editor.read_with(cx, |editor, cx| {
+            let buffer = editor.buffer().read(cx).snapshot(cx);
+            if buffer.len().0 > MAX_SOURCE_BYTES {
+                return (None, 0);
+            }
+            let head = editor.selections.newest_anchor().head().to_offset(&buffer).0;
+            (Some(buffer.text()), head)
+        });
+        let Some(text) = text else {
+            return;
+        };
+        let text_len = text.len();
+        let envs = parse_foldable_environments(&text);
+        let Some(target) = envs
+            .into_iter()
+            .filter(|env| env.range.start <= cursor_offset && cursor_offset <= env.range.end)
+            .min_by_key(|env| env.range.end - env.range.start)
+        else {
+            return;
+        };
+        let rendered = vec![RenderedEnvironmentFold {
+            label: format_environment_label(&target, settings.fold_env_line_count).into(),
+            range: target.range,
+            pill: settings.fold_env_pill,
+        }];
+        apply_environment_folds(&editor, text_len, &rendered, false, cx);
     }
 
     fn schedule_refresh(&mut self, debounce: bool, cx: &mut Context<Self>) {
@@ -241,7 +424,7 @@ impl LatexCitations {
         if !settings.conceal_citations {
             self.refresh_task = None;
             if !self.last_applied.is_empty() {
-                clear_citation_folds(&editor, cx);
+                clear_folds_of_type::<LatexCitationFold>(&editor, cx);
                 self.last_applied.clear();
             }
             return;
@@ -452,8 +635,8 @@ fn resolve_bib_path(base: &Path, raw: &str) -> Option<PathBuf> {
         .then_some(path)
 }
 
-fn clear_citation_folds(editor: &Entity<Editor>, cx: &mut App) {
-    let type_id = TypeId::of::<LatexCitationFold>();
+fn clear_folds_of_type<T: 'static>(editor: &Entity<Editor>, cx: &mut App) {
+    let type_id = TypeId::of::<T>();
     let display_map = editor.read(cx).display_map.clone();
     display_map.update(cx, |display_map, cx| {
         let snapshot = display_map.snapshot(cx);
@@ -469,6 +652,116 @@ fn clear_citation_folds(editor: &Entity<Editor>, cx: &mut App) {
         }
     });
     editor.update(cx, |_, cx| cx.notify());
+}
+
+fn apply_environment_folds(
+    editor: &Entity<Editor>,
+    expected_len: usize,
+    folds: &[RenderedEnvironmentFold],
+    replace_existing: bool,
+    cx: &mut App,
+) -> bool {
+    let type_id = TypeId::of::<LatexEnvironmentFold>();
+    let display_map = editor.read(cx).display_map.clone();
+    let editor_weak = editor.downgrade();
+
+    let applied = display_map.update(cx, |display_map, cx| {
+        let snapshot = display_map.snapshot(cx);
+        let buffer_snapshot = snapshot.buffer_snapshot();
+        let buffer_len = buffer_snapshot.len().0;
+        if buffer_len != expected_len && !folds.is_empty() {
+            return false;
+        }
+
+        if replace_existing {
+            let existing = snapshot
+                .folds_in_range(MultiBufferOffset(0)..buffer_snapshot.len())
+                .filter_map(|fold| {
+                    (fold.placeholder.type_tag == Some(type_id))
+                        .then_some(fold.range.start..fold.range.end)
+                })
+                .collect::<Vec<_>>();
+            if !existing.is_empty() {
+                display_map.remove_folds_with_type(existing, type_id, cx);
+            }
+        }
+
+        let creases = folds
+            .iter()
+            .filter_map(|env_fold| {
+                if env_fold.range.end > buffer_len || env_fold.range.start >= env_fold.range.end {
+                    return None;
+                }
+                let range: Range<Anchor> =
+                    buffer_snapshot.anchor_after(MultiBufferOffset(env_fold.range.start))
+                        ..buffer_snapshot.anchor_before(MultiBufferOffset(env_fold.range.end));
+                let label = env_fold.label.clone();
+                let pill = env_fold.pill;
+                let editor_weak = editor_weak.clone();
+
+                let placeholder = FoldPlaceholder {
+                    render: Arc::new(move |fold_id, fold_range, cx| {
+                        let editor_weak = editor_weak.clone();
+                        let font = ThemeSettings::get_global(cx).buffer_font.clone();
+                        let base_color = cx
+                            .theme()
+                            .syntax()
+                            .style_for_name("type")
+                            .and_then(|style| style.color)
+                            .or_else(|| {
+                                cx.theme()
+                                    .syntax()
+                                    .style_for_name("keyword")
+                                    .and_then(|style| style.color)
+                            })
+                            .unwrap_or_else(|| cx.theme().colors().text_muted);
+
+                        div()
+                            .id(fold_id)
+                            .font(font)
+                            .text_color(base_color)
+                            .when(pill, |this| {
+                                this.bg(base_color.opacity(0.12))
+                                    .hover(|style| style.bg(base_color.opacity(0.20)))
+                                    .px(px(4.))
+                                    .rounded_xs()
+                            })
+                            .cursor_pointer()
+                            .child(label.clone())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                editor_weak
+                                    .update(cx, |editor, cx| {
+                                        editor.unfold_ranges(
+                                            &[fold_range.start..fold_range.end],
+                                            true,
+                                            false,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })
+                                    .log_err();
+                            })
+                            .into_any_element()
+                    }),
+                    constrain_width: false,
+                    merge_adjacent: false,
+                    type_tag: Some(type_id),
+                    collapsed_text: None,
+                };
+                Some(Crease::simple(range, placeholder))
+            })
+            .collect::<Vec<_>>();
+
+        if !creases.is_empty() {
+            display_map.fold(creases, cx);
+        }
+        true
+    });
+    if applied {
+        editor.update(cx, |_, cx| cx.notify());
+    }
+    applied
 }
 
 fn apply_citation_folds(

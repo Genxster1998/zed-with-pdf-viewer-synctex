@@ -62,10 +62,11 @@ impl PdfViewerDb {
     query! {
         pub async fn save_path_state(
             pdf_path: PathBuf,
-            view_state: String
+            view_state: String,
+            updated_at: i64
         ) -> Result<()> {
             INSERT OR REPLACE INTO pdf_path_states(pdf_path, view_state, updated_at)
-            VALUES (?, ?, CAST(strftime('%s', 'now') AS INTEGER))
+            VALUES (?, ?, ?)
         }
     }
 

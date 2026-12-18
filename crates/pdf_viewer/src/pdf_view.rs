@@ -521,8 +521,11 @@ impl PdfView {
             {
                 let pdf_path = this.pdf_item.read(cx).path_on_host(cx);
                 let db = PdfViewerDb::global(cx);
+                let updated_at = current_unix_timestamp();
                 cx.background_spawn(async move {
-                    db.save_path_state(pdf_path, view_state).await.log_err();
+                    db.save_path_state(pdf_path, view_state, updated_at)
+                        .await
+                        .log_err();
                     db.prune_path_states().await.log_err();
                 })
                 .detach();
@@ -3580,8 +3583,9 @@ impl SerializableItem for PdfView {
         let pdf_path = self.pdf_item.read(cx).path_on_host(cx);
         let view_state = serde_json::to_string(&self.serialized_state()).log_err()?;
         let db = PdfViewerDb::global(cx);
+        let updated_at = current_unix_timestamp();
         Some(cx.background_spawn(async move {
-            db.save_path_state(pdf_path.clone(), view_state.clone())
+            db.save_path_state(pdf_path.clone(), view_state.clone(), updated_at)
                 .await?;
             db.prune_path_states().await?;
             db.save_pdf(item_id, workspace_id, pdf_path, view_state)
@@ -3592,6 +3596,12 @@ impl SerializableItem for PdfView {
     fn should_serialize(&self, event: &Self::Event) -> bool {
         matches!(event, PdfViewEvent::StateChanged)
     }
+}
+
+fn current_unix_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 #[cfg(test)]
