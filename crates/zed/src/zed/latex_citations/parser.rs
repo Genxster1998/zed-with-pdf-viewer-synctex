@@ -305,7 +305,7 @@ pub(crate) fn parse_foldable_environments(text: &str) -> Vec<FoldableEnvironment
                     let body = &text[env_end..env_end + found];
                     let line_count = text[start..end].bytes().filter(|&b| b == b'\n').count() + 1;
                     let caption = extract_first_command_arg(body, "caption")
-                        .or_else(|| extract_kv_caption(&text[env_end..env_end + found.min(256)]));
+                        .or_else(|| extract_kv_caption(body));
                     let label = extract_first_command_arg(body, "label");
                     environments.push(FoldableEnvironment {
                         range: start..end,
@@ -858,10 +858,9 @@ fn parse_authors(raw: &str) -> Vec<String> {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
             _ if depth == 0 && index + 5 <= bytes.len() => {
-                let candidate = &raw[index..index + 5];
                 if bytes[index].is_ascii_whitespace()
                     && bytes[index + 4].is_ascii_whitespace()
-                    && candidate[1..4].eq_ignore_ascii_case("and")
+                    && bytes[index + 1..index + 4].eq_ignore_ascii_case(b"and")
                 {
                     let piece = raw[start..index].trim();
                     if !piece.is_empty() {
@@ -2103,5 +2102,24 @@ See \cref{fig:arch}, \eqref{eq:loss}, \pageref{sec:intro}, and \ref{missing:key}
             InlineContent::Formatted { runs }
             if runs.iter().any(|run| run.text.contains("with") || run.text.contains("deliberately"))
         )));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_in_bibtex_and_listings() {
+        let bib = r#"
+            @article{schroder2024,
+              author = {Hans Schröder and Pál Erdős and Müller, Anna},
+              year = {2024},
+            }
+        "#;
+        let entries = parse_bibtex(bib);
+        let entry = entries.get("schroder2024").expect("entry parsed");
+        assert_eq!(entry.authors, vec!["Schröder", "Erdős", "Müller"]);
+
+        let long_utf8 = "ä".repeat(200);
+        let tex = format!("\\begin{{lstlisting}}[caption={{Café}}]\n{long_utf8}\n\\end{{lstlisting}}");
+        let envs = parse_foldable_environments(&tex);
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].caption.as_deref(), Some("Café"));
     }
 }
