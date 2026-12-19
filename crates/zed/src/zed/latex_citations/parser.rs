@@ -2,6 +2,58 @@ use std::{collections::HashMap, ops::Range};
 
 pub(crate) const MAX_CITATIONS: usize = 5_000;
 pub(crate) const MAX_ENVIRONMENTS: usize = 2_000;
+pub(crate) const MAX_INLINE_CONCEALS: usize = 6_000;
+const MAX_FORMATTED_RAW_BYTES: usize = 80;
+const MAX_HEADING_RAW_BYTES: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuxLabel {
+    pub number: String,
+    pub page: Option<String>,
+    pub title: Option<String>,
+    pub anchor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineOptions {
+    pub references: bool,
+    pub headings_and_items: bool,
+    pub formatting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StyledRun {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub monospace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineContent {
+    Reference {
+        label: String,
+        has_missing: bool,
+    },
+    Heading {
+        level: u8,
+        number: Option<String>,
+        title: String,
+    },
+    Item {
+        label: Option<String>,
+    },
+    Formatted {
+        runs: Vec<StyledRun>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineConceal {
+    pub range: Range<usize>,
+    pub content: InlineContent,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnvironmentKind {
@@ -1350,6 +1402,485 @@ fn read_quoted(text: &str, start: usize) -> Option<(&str, usize)> {
     None
 }
 
+pub(crate) fn parse_aux_labels(text: &str) -> HashMap<String, AuxLabel> {
+    let mut labels = HashMap::new();
+    let mut cursor = 0;
+
+    while let Some(relative) = text[cursor..].find("\\newlabel") {
+        let start = cursor + relative + "\\newlabel".len();
+        let Some((key_raw, after_key)) = read_group(text, start, '{', '}') else {
+            cursor = start;
+            continue;
+        };
+        let Some((payload_raw, end)) = read_group(text, after_key, '{', '}') else {
+            cursor = after_key;
+            continue;
+        };
+        cursor = end;
+
+        let key = key_raw.trim();
+        if key.is_empty() || key.ends_with("@cref") {
+            continue;
+        }
+
+        let mut parts = Vec::with_capacity(5);
+        let mut inner = 0;
+        while parts.len() < 5 {
+            let next = skip_ws(payload_raw, inner);
+            let Some((group, after)) = read_balanced(payload_raw, next, '{', '}') else {
+                break;
+            };
+            parts.push(group.trim());
+            inner = after;
+        }
+        let Some(number_raw) = parts.first().copied() else {
+            continue;
+        };
+        let number = clean_caption_text(number_raw);
+        if number.is_empty() {
+            continue;
+        }
+        let page = parts.get(1).and_then(|raw| non_empty_trim(raw));
+        let title = parts
+            .get(2)
+            .map(|raw| clean_caption_text(raw))
+            .filter(|title| !title.is_empty());
+        let anchor = parts.get(3).and_then(|raw| non_empty_trim(raw));
+
+        labels.insert(
+            key.to_owned(),
+            AuxLabel {
+                number,
+                page,
+                title,
+                anchor,
+            },
+        );
+    }
+
+    labels
+}
+
+pub(crate) fn parse_inline_conceals(
+    text: &str,
+    options: InlineOptions,
+    labels: &HashMap<String, AuxLabel>,
+) -> Vec<InlineConceal> {
+    if !options.references && !options.headings_and_items && !options.formatting {
+        return Vec::new();
+    }
+
+    let mut conceals = Vec::new();
+    let mut cursor = 0;
+    let mut verbatim_end: Option<&'static str> = None;
+    let mut in_body = !text.contains("\\begin{document}");
+    let mut counters = [0usize; 3];
+
+    while cursor < text.len() && conceals.len() < MAX_INLINE_CONCEALS {
+        if let Some(closing) = verbatim_end {
+            match text[cursor..].find(closing) {
+                Some(found) => {
+                    cursor += found + closing.len();
+                    verbatim_end = None;
+                }
+                None => break,
+            }
+            continue;
+        }
+
+        let Some(relative) = text[cursor..].find(['%', '\\']) else {
+            break;
+        };
+        let start = cursor + relative;
+        let slice = &text[start..];
+
+        if slice.starts_with('%') {
+            cursor = slice
+                .find('\n')
+                .map_or(text.len(), |newline| start + newline + 1);
+            continue;
+        }
+
+        let after_slash = &slice[1..];
+        let name_len = after_slash
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_len == 0 {
+            let step = after_slash.chars().next().map_or(0, char::len_utf8);
+            cursor = start + 1 + step;
+            continue;
+        }
+
+        let name = &after_slash[..name_len];
+        let mut position = start + 1 + name_len;
+        let starred = text[position..].starts_with('*');
+        if starred {
+            position += 1;
+        }
+
+        if name == "begin"
+            && let Some((env_raw, env_end)) = read_group(text, position, '{', '}')
+        {
+            let env_name = env_raw.trim();
+            if env_name == "document" {
+                in_body = true;
+            } else {
+                verbatim_end = verbatim_closer(env_name);
+            }
+            cursor = env_end;
+            continue;
+        }
+
+        if !in_body {
+            cursor = position;
+            continue;
+        }
+
+        if options.references
+            && matches!(
+                name,
+                "ref" | "eqref" | "pageref" | "autoref" | "cref" | "Cref" | "nameref"
+            )
+            && let Some((keys_raw, end)) = read_group(text, position, '{', '}')
+        {
+            let keys: Vec<&str> = keys_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .collect();
+            if !keys.is_empty() {
+                let (label, has_missing) = format_reference(name, &keys, labels);
+                conceals.push(InlineConceal {
+                    range: start..end,
+                    content: InlineContent::Reference { label, has_missing },
+                });
+                cursor = end;
+                continue;
+            }
+        }
+
+        if options.headings_and_items
+            && let Some(level) = heading_level(name)
+        {
+            let mut end_cursor = position;
+            if let Some((_, after_opt)) = read_group(text, end_cursor, '[', ']') {
+                end_cursor = after_opt;
+            }
+            if let Some((title_raw, end)) = read_group(text, end_cursor, '{', '}') {
+                let number = if !starred {
+                    advance_heading_counter(&mut counters, level)
+                } else {
+                    None
+                };
+                let raw = &text[start..end];
+                if raw.len() <= MAX_HEADING_RAW_BYTES
+                    && !raw.contains('\n')
+                    && !contains_embedded_reference_or_label(title_raw)
+                {
+                    let title = clean_caption_text(title_raw);
+                    if !title.is_empty() {
+                        conceals.push(InlineConceal {
+                            range: start..end,
+                            content: InlineContent::Heading {
+                                level,
+                                number,
+                                title,
+                            },
+                        });
+                    }
+                }
+                cursor = end;
+                continue;
+            }
+        }
+
+        if options.headings_and_items && name == "item" {
+            let next_char = text[position..].chars().next();
+            if let Some((label_raw, end)) = read_group(text, position, '[', ']') {
+                if end - start <= MAX_FORMATTED_RAW_BYTES
+                    && !text[start..end].contains('\n')
+                    && !contains_embedded_reference_or_label(label_raw)
+                {
+                    let cleaned = clean_caption_text(label_raw);
+                    conceals.push(InlineConceal {
+                        range: start..end,
+                        content: InlineContent::Item {
+                            label: (!cleaned.is_empty()).then_some(cleaned),
+                        },
+                    });
+                    cursor = end;
+                    continue;
+                }
+            } else if next_char.is_none_or(|ch| ch.is_whitespace()) {
+                conceals.push(InlineConceal {
+                    range: start..position,
+                    content: InlineContent::Item { label: None },
+                });
+                cursor = position;
+                continue;
+            }
+        }
+
+        if options.formatting
+            && let Some(style) = formatting_style(name)
+            && let Some((body_raw, end)) = read_group(text, position, '{', '}')
+        {
+            let raw = &text[start..end];
+            if raw.len() <= MAX_FORMATTED_RAW_BYTES && !raw.contains('\n') {
+                let mut runs = Vec::new();
+                if collect_styled_runs(body_raw, style, &mut runs) && !runs.is_empty() {
+                    conceals.push(InlineConceal {
+                        range: start..end,
+                        content: InlineContent::Formatted { runs },
+                    });
+                    cursor = end;
+                    continue;
+                }
+            }
+            // Still scan inside longer formatting wrappers so citations/refs/nested
+            // items aren't skipped.
+            cursor = position;
+            continue;
+        }
+
+        cursor = position;
+    }
+
+    conceals
+}
+
+fn format_reference(
+    command: &str,
+    keys: &[&str],
+    labels: &HashMap<String, AuxLabel>,
+) -> (String, bool) {
+    let mut has_missing = false;
+    let mut parts = Vec::with_capacity(keys.len());
+
+    for key in keys {
+        let Some(entry) = labels.get(*key) else {
+            has_missing = true;
+            let missing = match command {
+                "eqref" => format!("(?{key})"),
+                "pageref" => format!("p. ?{key}"),
+                _ => format!("?{key}"),
+            };
+            parts.push(missing);
+            continue;
+        };
+
+        let formatted = match command {
+            "eqref" => format!("({})", entry.number),
+            "pageref" => format!(
+                "p. {}",
+                entry.page.as_deref().unwrap_or(entry.number.as_str())
+            ),
+            "nameref" => entry
+                .title
+                .clone()
+                .unwrap_or_else(|| entry.number.clone()),
+            "autoref" | "Cref" => {
+                if let Some(prefix) = reference_prefix(key, entry.anchor.as_deref(), false) {
+                    if prefix == "Equation" {
+                        format!("{prefix} ({})", entry.number)
+                    } else {
+                        format!("{prefix} {}", entry.number)
+                    }
+                } else {
+                    entry.number.clone()
+                }
+            }
+            "cref" => {
+                if let Some(prefix) = reference_prefix(key, entry.anchor.as_deref(), true) {
+                    if prefix == "Eq." {
+                        format!("{prefix} ({})", entry.number)
+                    } else {
+                        format!("{prefix} {}", entry.number)
+                    }
+                } else {
+                    entry.number.clone()
+                }
+            }
+            _ => entry.number.clone(),
+        };
+        parts.push(formatted);
+    }
+
+    (parts.join(", "), has_missing)
+}
+
+fn reference_prefix(key: &str, anchor: Option<&str>, short: bool) -> Option<&'static str> {
+    let kind = anchor
+        .and_then(|value| value.split('.').next())
+        .or_else(|| key.split(':').next())?;
+    match kind {
+        "figure" | "fig" => Some(if short { "Fig." } else { "Figure" }),
+        "table" | "tab" => Some(if short { "Tab." } else { "Table" }),
+        "equation" | "eq" => Some(if short { "Eq." } else { "Equation" }),
+        "section" | "subsection" | "subsubsection" | "sec" => {
+            Some(if short { "Sec." } else { "Section" })
+        }
+        "algorithm" | "alg" => Some(if short { "Alg." } else { "Algorithm" }),
+        "listing" | "lstlisting" | "lst" => Some(if short { "Lst." } else { "Listing" }),
+        _ => None,
+    }
+}
+
+fn heading_level(name: &str) -> Option<u8> {
+    match name {
+        "section" => Some(1),
+        "subsection" => Some(2),
+        "subsubsection" => Some(3),
+        "paragraph" => Some(4),
+        "subparagraph" => Some(5),
+        _ => None,
+    }
+}
+
+fn advance_heading_counter(counters: &mut [usize; 3], level: u8) -> Option<String> {
+    match level {
+        1 => {
+            counters[0] += 1;
+            counters[1] = 0;
+            counters[2] = 0;
+            Some(format!("{}", counters[0]))
+        }
+        2 => {
+            counters[1] += 1;
+            counters[2] = 0;
+            Some(format!("{}.{}", counters[0], counters[1]))
+        }
+        3 => {
+            counters[2] += 1;
+            Some(format!("{}.{}.{}", counters[0], counters[1], counters[2]))
+        }
+        _ => None,
+    }
+}
+
+fn contains_embedded_reference_or_label(raw: &str) -> bool {
+    raw.contains("\\cite")
+        || raw.contains("\\parencite")
+        || raw.contains("\\textcite")
+        || raw.contains("\\autocite")
+        || raw.contains("\\ref")
+        || raw.contains("\\eqref")
+        || raw.contains("\\cref")
+        || raw.contains("\\Cref")
+        || raw.contains("\\autoref")
+        || raw.contains("\\pageref")
+        || raw.contains("\\label")
+        || raw.contains("\\href")
+        || raw.contains('$')
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    monospace: bool,
+}
+
+fn formatting_style(name: &str) -> Option<ActiveStyle> {
+    match name {
+        "textbf" => Some(ActiveStyle {
+            bold: true,
+            ..ActiveStyle::default()
+        }),
+        "textit" | "emph" => Some(ActiveStyle {
+            italic: true,
+            ..ActiveStyle::default()
+        }),
+        "underline" => Some(ActiveStyle {
+            underline: true,
+            ..ActiveStyle::default()
+        }),
+        "texttt" => Some(ActiveStyle {
+            monospace: true,
+            ..ActiveStyle::default()
+        }),
+        _ => None,
+    }
+}
+
+fn merge_style(base: ActiveStyle, added: ActiveStyle) -> ActiveStyle {
+    ActiveStyle {
+        bold: base.bold || added.bold,
+        italic: base.italic || added.italic,
+        underline: base.underline || added.underline,
+        monospace: base.monospace || added.monospace,
+    }
+}
+
+fn collect_styled_runs(raw: &str, style: ActiveStyle, output: &mut Vec<StyledRun>) -> bool {
+    let mut cursor = 0;
+    let mut plain = String::new();
+
+    let flush = |plain: &mut String, output: &mut Vec<StyledRun>| {
+        if !plain.is_empty() {
+            output.push(StyledRun {
+                text: std::mem::take(plain),
+                bold: style.bold,
+                italic: style.italic,
+                underline: style.underline,
+                monospace: style.monospace,
+            });
+        }
+    };
+
+    while cursor < raw.len() {
+        let Some(ch) = raw[cursor..].chars().next() else {
+            break;
+        };
+        if matches!(ch, '$' | '%' | '\n' | '\r') {
+            return false;
+        }
+        if ch == '\\' {
+            let after_slash = &raw[cursor + 1..];
+            let name_len = after_slash
+                .bytes()
+                .take_while(u8::is_ascii_alphabetic)
+                .count();
+            if name_len == 0 {
+                let Some(escaped) = after_slash.chars().next() else {
+                    return false;
+                };
+                if matches!(escaped, '\\' | '[' | '(') {
+                    return false;
+                }
+                plain.push(escaped);
+                cursor += 1 + escaped.len_utf8();
+                continue;
+            }
+            let name = &after_slash[..name_len];
+            let Some(nested_style) = formatting_style(name) else {
+                return false;
+            };
+            let position = cursor + 1 + name_len;
+            let Some((inner, end)) = read_group(raw, position, '{', '}') else {
+                return false;
+            };
+            flush(&mut plain, output);
+            if !collect_styled_runs(inner, merge_style(style, nested_style), output) {
+                return false;
+            }
+            cursor = end;
+            continue;
+        }
+        if ch == '~' {
+            plain.push(' ');
+        } else if ch != '{' && ch != '}' {
+            plain.push(ch);
+        }
+        cursor += ch.len_utf8();
+    }
+
+    flush(&mut plain, output);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1484,5 +2015,93 @@ mod tests {
         assert_eq!(outer[0].kind, EnvironmentKind::Figure);
         assert_eq!(outer[1].kind, EnvironmentKind::Table);
         assert_eq!(outer[2].kind, EnvironmentKind::Listing);
+    }
+
+    #[test]
+    fn parses_aux_labels_and_inline_conceals() {
+        let aux = r#"
+\newlabel{fig:arch}{{2}{5}{Architecture}{figure.caption.2}{}}
+\newlabel{fig:arch@cref}{{[figure][2][]2}{[1][5][]5}}
+\newlabel{eq:loss}{{3}{6}{}{equation.0.3}{}}
+\newlabel{sec:intro}{{1}{1}{Introduction}{section.1}{}}
+"#;
+        let labels = parse_aux_labels(aux);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels.get("fig:arch").map(|l| l.number.as_str()), Some("2"));
+
+        let tex = r#"
+\begin{document}
+\section{Introduction}
+\subsection{Background}
+See \cref{fig:arch}, \eqref{eq:loss}, \pageref{sec:intro}, and \ref{missing:key}.
+\begin{itemize}
+  \item First \textbf{bold \textit{and italic}} phrase with \texttt{code}.
+  \item[Note:] Keep \textbf{with \citep{smith2024}} unwrapped.
+\end{itemize}
+\textbf{This is a deliberately very long bold span that exceeds eighty raw characters in total length.}
+\end{document}
+"#;
+        let items = parse_inline_conceals(
+            tex,
+            InlineOptions {
+                references: true,
+                headings_and_items: true,
+                formatting: true,
+            },
+            &labels,
+        );
+
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Heading { level: 1, number: Some(num), title }
+            if num == "1" && title == "Introduction"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Heading { level: 2, number: Some(num), title }
+            if num == "1.1" && title == "Background"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Reference { label, has_missing: false } if label == "Fig. 2"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Reference { label, has_missing: false } if label == "(3)"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Reference { label, has_missing: false } if label == "p. 1"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Reference { label, has_missing: true } if label == "?missing:key"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Item { label: None }
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Item { label: Some(label) } if label == "Note:"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Formatted { runs }
+            if runs.len() == 2
+                && runs[0].text == "bold " && runs[0].bold && !runs[0].italic
+                && runs[1].text == "and italic" && runs[1].bold && runs[1].italic
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Formatted { runs }
+            if runs.len() == 1 && runs[0].text == "code" && runs[0].monospace
+        )));
+        // Neither the citation-containing \textbf nor the >80-char \textbf is folded.
+        assert!(!items.iter().any(|item| matches!(
+            &item.content,
+            InlineContent::Formatted { runs }
+            if runs.iter().any(|run| run.text.contains("with") || run.text.contains("deliberately"))
+        )));
     }
 }

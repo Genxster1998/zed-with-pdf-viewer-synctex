@@ -15,7 +15,8 @@ use editor::{
 };
 use fs::MTime;
 use gpui::{
-    App, AppContext as _, Context, Entity, Global, MouseButton, Subscription, Task, Window, actions,
+    App, AppContext as _, Context, Entity, FontWeight, Global, MouseButton, Subscription, Task,
+    Window, actions,
 };
 use project::{Project, ProjectPath};
 use serde::{Deserialize, Serialize};
@@ -26,8 +27,10 @@ use util::{ResultExt as _, paths::normalize_lexically};
 use workspace::Workspace;
 
 use self::parser::{
-    BibEntry, format_citation, format_environment_label, outermost_environments, parse_aux_bibcites,
+    AuxLabel, BibEntry, InlineConceal, InlineContent, InlineOptions, format_citation,
+    format_environment_label, outermost_environments, parse_aux_bibcites, parse_aux_labels,
     parse_bibliography_paths, parse_bibtex, parse_citations, parse_foldable_environments,
+    parse_inline_conceals,
 };
 use super::latex::{MAX_SOURCE_BYTES, UPDATE_DELAY, read_source, resolve_root, source_path};
 
@@ -48,6 +51,12 @@ actions!(
         ToggleEnvironmentFoldPill,
         /// Toggle line counts on folded LaTeX environment labels.
         ToggleEnvironmentFoldLineCount,
+        /// Toggle inline concealment of LaTeX reference commands using .aux labels.
+        ToggleReferenceConcealment,
+        /// Toggle inline concealment of LaTeX section headings and \item bullets.
+        ToggleHeadingAndItemConcealment,
+        /// Toggle inline rendering of short single-line \textbf, \textit, \emph, \texttt, and \underline spans.
+        ToggleFormattingConcealment,
     ]
 );
 
@@ -56,6 +65,13 @@ const MAX_SUPPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 struct LatexCitationFold;
 struct LatexEnvironmentFold;
+struct LatexInlineFold;
+
+#[derive(Clone, Default)]
+struct AuxData {
+    bibcites: HashMap<String, String>,
+    labels: HashMap<String, AuxLabel>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,6 +82,9 @@ pub(super) struct CitationSettings {
     pub fold_environments: bool,
     pub fold_env_pill: bool,
     pub fold_env_line_count: bool,
+    pub conceal_references: bool,
+    pub conceal_headings_and_items: bool,
+    pub conceal_formatting: bool,
 }
 
 impl Default for CitationSettings {
@@ -77,6 +96,9 @@ impl Default for CitationSettings {
             fold_environments: false,
             fold_env_pill: true,
             fold_env_line_count: true,
+            conceal_references: true,
+            conceal_headings_and_items: true,
+            conceal_formatting: true,
         }
     }
 }
@@ -132,9 +154,10 @@ pub(super) struct LatexCitations {
     active_source: Option<ProjectPath>,
     _editor_subscription: Option<Subscription>,
     bib_cache: HashMap<PathBuf, (MTime, HashMap<String, BibEntry>)>,
-    aux_cache: HashMap<PathBuf, (MTime, HashMap<String, String>)>,
+    aux_cache: HashMap<PathBuf, (MTime, AuxData)>,
     last_applied: Vec<RenderedCitation>,
     last_env_applied: Vec<RenderedEnvironmentFold>,
+    last_inline_applied: Vec<InlineConceal>,
     refresh_task: Option<Task<()>>,
     env_refresh_task: Option<Task<()>>,
 }
@@ -164,6 +187,7 @@ impl LatexCitations {
                 aux_cache: HashMap::new(),
                 last_applied: Vec::new(),
                 last_env_applied: Vec::new(),
+                last_inline_applied: Vec::new(),
                 refresh_task: None,
                 env_refresh_task: None,
             };
@@ -252,6 +276,39 @@ impl LatexCitations {
                 .update(cx, |this, cx| this.schedule_env_refresh(false, true, cx))
                 .log_err();
         });
+
+        let toggle_refs = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleReferenceConcealment, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.conceal_references = !settings.conceal_references;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_refs
+                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .log_err();
+        });
+
+        let toggle_headings = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleHeadingAndItemConcealment, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.conceal_headings_and_items = !settings.conceal_headings_and_items;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_headings
+                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .log_err();
+        });
+
+        let toggle_formatting = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleFormattingConcealment, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.conceal_formatting = !settings.conceal_formatting;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_formatting
+                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .log_err();
+        });
     }
 
     fn set_active_editor(
@@ -266,6 +323,7 @@ impl LatexCitations {
             self._editor_subscription = None;
             self.last_applied.clear();
             self.last_env_applied.clear();
+            self.last_inline_applied.clear();
             self.refresh_task = None;
             self.env_refresh_task = None;
             return;
@@ -281,6 +339,7 @@ impl LatexCitations {
         self.active_source = Some(source);
         self.last_applied.clear();
         self.last_env_applied.clear();
+        self.last_inline_applied.clear();
         self._editor_subscription = Some(cx.subscribe_in(
             &editor,
             window,
@@ -310,6 +369,7 @@ impl LatexCitations {
             if !self.last_env_applied.is_empty() {
                 clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
                 self.last_env_applied.clear();
+                self.schedule_refresh(false, cx);
             }
             return;
         }
@@ -374,6 +434,7 @@ impl LatexCitations {
                 }
                 if apply_environment_folds(&editor, text_len, &rendered, true, cx) {
                     this.last_env_applied = rendered;
+                    this.schedule_refresh(false, cx);
                 }
             })
             .log_err();
@@ -422,18 +483,40 @@ impl LatexCitations {
         };
 
         let settings = CitationSettings::get(cx);
+        let inline_options = InlineOptions {
+            references: settings.conceal_references,
+            headings_and_items: settings.conceal_headings_and_items,
+            formatting: settings.conceal_formatting,
+        };
+        let any_inline = inline_options.references
+            || inline_options.headings_and_items
+            || inline_options.formatting;
+
         if !settings.conceal_citations {
-            self.refresh_task = None;
             if !self.last_applied.is_empty() {
                 clear_folds_of_type::<LatexCitationFold>(&editor, cx);
                 self.last_applied.clear();
             }
+        }
+        if !any_inline {
+            if !self.last_inline_applied.is_empty() {
+                clear_folds_of_type::<LatexInlineFold>(&editor, cx);
+                self.last_inline_applied.clear();
+            }
+        }
+        if !settings.conceal_citations && !any_inline {
+            self.refresh_task = None;
             return;
         }
 
         let project = self.project.clone();
         let mut bib_cache = self.bib_cache.clone();
         let mut aux_cache = self.aux_cache.clone();
+        let env_ranges = self
+            .last_env_applied
+            .iter()
+            .map(|env| env.range.clone())
+            .collect::<Vec<_>>();
 
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
@@ -461,60 +544,74 @@ impl LatexCitations {
                 });
 
                 let Some(text) = text else {
-                    return Ok::<_, anyhow::Error>((0usize, Vec::new(), bib_cache, aux_cache));
+                    return Ok::<_, anyhow::Error>((
+                        0usize,
+                        Vec::new(),
+                        Vec::new(),
+                        bib_cache,
+                        aux_cache,
+                    ));
                 };
                 let text_len = text.len();
 
-                let spans = cx
-                    .background_spawn({
+                let spans = if settings.conceal_citations {
+                    cx.background_spawn({
                         let text = text.clone();
                         async move { parse_citations(&text) }
                     })
-                    .await;
-                if spans.is_empty() {
-                    return Ok((text_len, Vec::new(), bib_cache, aux_cache));
-                }
-
-                let root = resolve_root(&project, source.clone(), None, cx)
                     .await
-                    .unwrap_or_else(|_| source.clone());
-                let root_text = if root == source {
-                    text.clone()
                 } else {
-                    read_source(&project, &root, cx).await.unwrap_or_default()
+                    Vec::new()
                 };
 
-                let (bib_paths, aux_path) = project.read_with(cx, |project, cx| {
-                    let source_abs = project.absolute_path(&source, cx);
-                    let root_abs = project.absolute_path(&root, cx);
-                    let base = root_abs
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .or_else(|| source_abs.as_deref().and_then(Path::parent));
-
-                    let mut bib_paths = Vec::new();
-                    if let Some(base) = base {
-                        let mut raw_paths = parse_bibliography_paths(&root_text);
-                        if root != source {
-                            raw_paths.extend(parse_bibliography_paths(&text));
-                        }
-                        for raw in raw_paths {
-                            if let Some(resolved) = resolve_bib_path(base, &raw)
-                                && !bib_paths.contains(&resolved)
-                            {
-                                bib_paths.push(resolved);
-                            }
-                        }
-                    }
-
-                    let aux_path = root_abs.map(|path| path.with_extension("aux"));
-                    (bib_paths, aux_path)
-                });
+                let needs_bib = !spans.is_empty();
+                let needs_aux =
+                    (settings.numeric_citations && !spans.is_empty()) || inline_options.references;
 
                 let mut merged_entries: HashMap<String, BibEntry> = HashMap::new();
-                if let Some(fs) = project.read_with(cx, |project, _| {
-                    project.is_local().then(|| project.fs().clone())
-                }) {
+                let mut aux_data = AuxData::default();
+
+                if (needs_bib || needs_aux)
+                    && let Some(fs) = project.read_with(cx, |project, _| {
+                        project.is_local().then(|| project.fs().clone())
+                    })
+                {
+                    let root = resolve_root(&project, source.clone(), None, cx)
+                        .await
+                        .unwrap_or_else(|_| source.clone());
+                    let root_text = if root == source {
+                        text.clone()
+                    } else {
+                        read_source(&project, &root, cx).await.unwrap_or_default()
+                    };
+
+                    let (bib_paths, aux_path) = project.read_with(cx, |project, cx| {
+                        let source_abs = project.absolute_path(&source, cx);
+                        let root_abs = project.absolute_path(&root, cx);
+                        let base = root_abs
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .or_else(|| source_abs.as_deref().and_then(Path::parent));
+
+                        let mut bib_paths = Vec::new();
+                        if needs_bib && let Some(base) = base {
+                            let mut raw_paths = parse_bibliography_paths(&root_text);
+                            if root != source {
+                                raw_paths.extend(parse_bibliography_paths(&text));
+                            }
+                            for raw in raw_paths {
+                                if let Some(resolved) = resolve_bib_path(base, &raw)
+                                    && !bib_paths.contains(&resolved)
+                                {
+                                    bib_paths.push(resolved);
+                                }
+                            }
+                        }
+
+                        let aux_path = root_abs.map(|path| path.with_extension("aux"));
+                        (bib_paths, aux_path)
+                    });
+
                     for bib_path in bib_paths {
                         let Ok(Some(metadata)) = fs.metadata(&bib_path).await else {
                             continue;
@@ -546,8 +643,7 @@ impl LatexCitations {
                         }
                     }
 
-                    let mut aux_numbers = HashMap::new();
-                    if settings.numeric_citations
+                    if needs_aux
                         && let Some(aux_path) = aux_path
                         && let Ok(Some(metadata)) = fs.metadata(&aux_path).await
                         && !metadata.is_dir
@@ -557,51 +653,91 @@ impl LatexCitations {
                         let needs_load = aux_cache
                             .get(&aux_path)
                             .is_none_or(|(cached_mtime, _)| *cached_mtime != metadata.mtime);
-                        if needs_load {
-                            if let Ok(contents) = fs.load(&aux_path).await {
-                                let parsed = cx
-                                    .background_spawn(async move { parse_aux_bibcites(&contents) })
-                                    .await;
-                                aux_cache.insert(aux_path.clone(), (metadata.mtime, parsed));
-                            }
+                        if needs_load
+                            && let Ok(contents) = fs.load(&aux_path).await
+                        {
+                            let parsed = cx
+                                .background_spawn(async move {
+                                    AuxData {
+                                        bibcites: parse_aux_bibcites(&contents),
+                                        labels: parse_aux_labels(&contents),
+                                    }
+                                })
+                                .await;
+                            aux_cache.insert(aux_path.clone(), (metadata.mtime, parsed));
                         }
                         if let Some((_, cached)) = aux_cache.get(&aux_path) {
-                            aux_numbers = cached.clone();
+                            aux_data = cached.clone();
                         }
                     }
-
-                    let rendered = spans
-                        .into_iter()
-                        .filter(|span| {
-                            !selections.iter().any(|selection| {
-                                selection.start <= span.range.end
-                                    && selection.end >= span.range.start
-                            })
-                        })
-                        .map(|span| {
-                            let (label, has_missing) = format_citation(
-                                &span,
-                                &merged_entries,
-                                &aux_numbers,
-                                settings.numeric_citations,
-                            );
-                            RenderedCitation {
-                                range: span.range,
-                                label: label.into(),
-                                has_missing,
-                                pill: settings.citation_pill,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-
-                    return Ok((text_len, rendered, bib_cache, aux_cache));
                 }
 
-                Ok((text_len, Vec::new(), bib_cache, aux_cache))
+                let citation_ranges = spans
+                    .iter()
+                    .map(|span| span.range.clone())
+                    .collect::<Vec<_>>();
+
+                let rendered_citations = spans
+                    .into_iter()
+                    .filter(|span| {
+                        !selections.iter().any(|selection| {
+                            selection.start <= span.range.end
+                                && selection.end >= span.range.start
+                        }) && !env_ranges.iter().any(|env| {
+                            span.range.start < env.end && span.range.end > env.start
+                        })
+                    })
+                    .map(|span| {
+                        let (label, has_missing) = format_citation(
+                            &span,
+                            &merged_entries,
+                            &aux_data.bibcites,
+                            settings.numeric_citations,
+                        );
+                        RenderedCitation {
+                            range: span.range,
+                            label: label.into(),
+                            has_missing,
+                            pill: settings.citation_pill,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                let rendered_inlines = if any_inline {
+                    let labels = aux_data.labels;
+                    cx.background_spawn(async move {
+                        parse_inline_conceals(&text, inline_options, &labels)
+                            .into_iter()
+                            .filter(|item| {
+                                !selections.iter().any(|selection| {
+                                    selection.start <= item.range.end
+                                        && selection.end >= item.range.start
+                                }) && !citation_ranges.iter().any(|cite| {
+                                    item.range.start < cite.end && item.range.end > cite.start
+                                }) && !env_ranges.iter().any(|env| {
+                                    item.range.start < env.end && item.range.end > env.start
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                } else {
+                    Vec::new()
+                };
+
+                Ok((
+                    text_len,
+                    rendered_citations,
+                    rendered_inlines,
+                    bib_cache,
+                    aux_cache,
+                ))
             }
             .await;
 
-            let Some((text_len, rendered, new_bib_cache, new_aux_cache)) = result.log_err() else {
+            let Some((text_len, rendered, rendered_inlines, new_bib_cache, new_aux_cache)) =
+                result.log_err()
+            else {
                 return;
             };
             this.update(cx, |this, cx| {
@@ -610,11 +746,15 @@ impl LatexCitations {
                 if this.active_editor.as_ref() != Some(&editor) {
                     return;
                 }
-                if this.last_applied == rendered {
-                    return;
-                }
-                if apply_citation_folds(&editor, text_len, &rendered, cx) {
+                if this.last_applied != rendered
+                    && apply_citation_folds(&editor, text_len, &rendered, cx)
+                {
                     this.last_applied = rendered;
+                }
+                if this.last_inline_applied != rendered_inlines
+                    && apply_inline_folds(&editor, text_len, &rendered_inlines, cx)
+                {
+                    this.last_inline_applied = rendered_inlines;
                 }
             })
             .log_err();
@@ -847,6 +987,187 @@ fn apply_citation_folds(
                             })
                             .cursor_pointer()
                             .child(label.clone())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                editor_weak
+                                    .update(cx, |editor, cx| {
+                                        editor.unfold_ranges(
+                                            &[fold_range.start..fold_range.end],
+                                            true,
+                                            false,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })
+                                    .log_err();
+                            })
+                            .into_any_element()
+                    }),
+                    constrain_width: false,
+                    merge_adjacent: false,
+                    type_tag: Some(type_id),
+                    collapsed_text: None,
+                };
+                Some(Crease::simple(range, placeholder))
+            })
+            .collect::<Vec<_>>();
+
+        if !creases.is_empty() {
+            display_map.fold(creases, cx);
+        }
+        true
+    });
+    if applied {
+        editor.update(cx, |_, cx| cx.notify());
+    }
+    applied
+}
+
+fn apply_inline_folds(
+    editor: &Entity<Editor>,
+    expected_len: usize,
+    items: &[InlineConceal],
+    cx: &mut App,
+) -> bool {
+    let type_id = TypeId::of::<LatexInlineFold>();
+    let display_map = editor.read(cx).display_map.clone();
+    let editor_weak = editor.downgrade();
+
+    let applied = display_map.update(cx, |display_map, cx| {
+        let snapshot = display_map.snapshot(cx);
+        let buffer_snapshot = snapshot.buffer_snapshot();
+        let buffer_len = buffer_snapshot.len().0;
+        if buffer_len != expected_len && !items.is_empty() {
+            return false;
+        }
+
+        let existing = snapshot
+            .folds_in_range(MultiBufferOffset(0)..buffer_snapshot.len())
+            .filter_map(|fold| {
+                (fold.placeholder.type_tag == Some(type_id))
+                    .then_some(fold.range.start..fold.range.end)
+            })
+            .collect::<Vec<_>>();
+        if !existing.is_empty() {
+            display_map.remove_folds_with_type(existing, type_id, cx);
+        }
+
+        let creases = items
+            .iter()
+            .filter_map(|item| {
+                if item.range.end > buffer_len || item.range.start >= item.range.end {
+                    return None;
+                }
+                let range: Range<Anchor> =
+                    buffer_snapshot.anchor_after(MultiBufferOffset(item.range.start))
+                        ..buffer_snapshot.anchor_before(MultiBufferOffset(item.range.end));
+                let content = item.content.clone();
+                let editor_weak = editor_weak.clone();
+
+                let placeholder = FoldPlaceholder {
+                    render: Arc::new(move |fold_id, fold_range, cx| {
+                        let editor_weak = editor_weak.clone();
+                        let font = ThemeSettings::get_global(cx).buffer_font.clone();
+                        let element = match &content {
+                            InlineContent::Reference { label, has_missing } => {
+                                let base_color = if *has_missing {
+                                    cx.theme().status().warning
+                                } else {
+                                    cx.theme()
+                                        .syntax()
+                                        .style_for_name("string.special")
+                                        .and_then(|style| style.color)
+                                        .or_else(|| {
+                                            cx.theme()
+                                                .syntax()
+                                                .style_for_name("enum")
+                                                .and_then(|style| style.color)
+                                        })
+                                        .unwrap_or_else(|| cx.theme().status().success)
+                                };
+                                div()
+                                    .id(fold_id)
+                                    .font(font)
+                                    .text_color(base_color)
+                                    .bg(base_color.opacity(0.14))
+                                    .hover(|style| style.bg(base_color.opacity(0.22)))
+                                    .px(px(2.))
+                                    .rounded_xs()
+                                    .child(SharedString::from(label.clone()))
+                            }
+                            InlineContent::Heading {
+                                level,
+                                number,
+                                title,
+                            } => {
+                                let base_color = cx
+                                    .theme()
+                                    .syntax()
+                                    .style_for_name("title")
+                                    .and_then(|style| style.color)
+                                    .or_else(|| {
+                                        cx.theme()
+                                            .syntax()
+                                            .style_for_name("keyword")
+                                            .and_then(|style| style.color)
+                                    })
+                                    .unwrap_or_else(|| cx.theme().colors().text_accent);
+                                let display = match number {
+                                    Some(number) => format!("{number}  {title}"),
+                                    None => title.clone(),
+                                };
+                                let tint = if *level <= 2 { 0.10 } else { 0.06 };
+                                div()
+                                    .id(fold_id)
+                                    .font(font)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(base_color)
+                                    .bg(base_color.opacity(tint))
+                                    .hover(|style| style.bg(base_color.opacity(tint + 0.08)))
+                                    .px(px(3.))
+                                    .rounded_xs()
+                                    .child(SharedString::from(display))
+                            }
+                            InlineContent::Item { label } => {
+                                let accent = cx.theme().colors().text_accent;
+                                match label {
+                                    Some(label) => div()
+                                        .id(fold_id)
+                                        .font(font)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(accent)
+                                        .child(SharedString::from(label.clone())),
+                                    None => div()
+                                        .id(fold_id)
+                                        .font(font)
+                                        .text_color(accent)
+                                        .child("•"),
+                                }
+                            }
+                            InlineContent::Formatted { runs } => {
+                                let text_color = cx.theme().colors().text;
+                                let code_bg = cx.theme().colors().element_background;
+                                h_flex()
+                                    .id(fold_id)
+                                    .font(font)
+                                    .text_color(text_color)
+                                    .children(runs.iter().map(|run| {
+                                        div()
+                                            .when(run.bold, |this| {
+                                                this.font_weight(FontWeight::BOLD)
+                                            })
+                                            .when(run.italic, |this| this.italic())
+                                            .when(run.underline, |this| this.underline())
+                                            .when(run.monospace, |this| {
+                                                this.bg(code_bg).px(px(2.)).rounded_xs()
+                                            })
+                                            .child(SharedString::from(run.text.clone()))
+                                    }))
+                            }
+                        };
+
+                        element
+                            .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {
                                 editor_weak

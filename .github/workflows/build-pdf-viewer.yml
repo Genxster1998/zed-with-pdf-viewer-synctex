@@ -9,6 +9,8 @@ on:
   push:
     branches:
       - pdf-viewer
+    paths-ignore:
+      - "**.md"
   workflow_dispatch:
 
 concurrency:
@@ -112,7 +114,14 @@ jobs:
           # silently restore a mismatched release cache.
           key: macos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('.cargo/bundle-config.toml') }}
           cache-workspace-crates: true
-          cache-on-failure: false
+          cache-on-failure: true
+
+      - name: Restore cached CLI binary
+        id: cli-cache
+        uses: actions/cache@v4
+        with:
+          path: target/release/cli
+          key: zed-cli-macos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.ZED_RELEASE_CHANNEL }}-${{ hashFiles('Cargo.lock', '.cargo/bundle-config.toml', 'crates/cli/**', 'crates/askpass/**', 'crates/collections/**', 'crates/paths/**', 'crates/release_channel/**', 'crates/util/**', 'crates/util_macros/**') }}
 
       # Disabled to avoid building and caching the debug test profile on macOS.
       # - name: Test the PDF viewer
@@ -123,7 +132,11 @@ jobs:
           SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           export SDKROOT
           cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
-          cargo --config .cargo/bundle-config.toml build --release --package cli --bin cli
+          if [[ "${{ steps.cli-cache.outputs.cache-hit }}" != "true" ]]; then
+            cargo --config .cargo/bundle-config.toml build --release --package cli --bin cli
+          else
+            echo "Reusing cached target/release/cli"
+          fi
 
       - name: Package as "Zed Dev.app" with Pdfium
         run: |
