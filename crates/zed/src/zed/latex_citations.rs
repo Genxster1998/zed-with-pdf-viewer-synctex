@@ -15,8 +15,7 @@ use editor::{
 };
 use fs::MTime;
 use gpui::{
-    App, AppContext as _, Context, Entity, Global, MouseButton, Subscription, Task, WeakEntity,
-    Window, actions,
+    App, AppContext as _, Context, Entity, Global, MouseButton, Subscription, Task, Window, actions,
 };
 use project::{Project, ProjectPath};
 use serde::{Deserialize, Serialize};
@@ -128,7 +127,6 @@ struct RenderedEnvironmentFold {
 }
 
 pub(super) struct LatexCitations {
-    workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     active_editor: Option<Entity<Editor>>,
     active_source: Option<ProjectPath>,
@@ -152,10 +150,12 @@ impl LatexCitations {
         }
 
         let project = workspace.project().clone();
+        // Read the initial active item directly from `workspace` because `register`
+        // runs while `Workspace` is already leased for update.
+        let initial_active = active_latex_editor(workspace, cx);
         let workspace_handle = cx.entity();
         let controller = cx.new(|cx: &mut Context<Self>| {
             let mut this = Self {
-                workspace: workspace_handle.downgrade(),
                 project,
                 active_editor: None,
                 active_source: None,
@@ -170,14 +170,15 @@ impl LatexCitations {
             cx.subscribe_in(
                 &workspace_handle,
                 window,
-                |this, _, event, window, cx| {
+                |this, workspace, event, window, cx| {
                     if matches!(event, workspace::Event::ActiveItemChanged) {
-                        this.sync_active_editor(window, cx);
+                        let active = workspace.read_with(cx, active_latex_editor);
+                        this.set_active_editor(active, window, cx);
                     }
                 },
             )
             .detach();
-            this.sync_active_editor(window, cx);
+            this.set_active_editor(initial_active, window, cx);
             this
         });
 
@@ -253,14 +254,12 @@ impl LatexCitations {
         });
     }
 
-    fn sync_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.workspace.upgrade().and_then(|workspace| {
-            let item = workspace.read(cx).active_item(cx)?;
-            let source = source_path(item.as_ref(), cx)?;
-            let editor = item.downcast::<Editor>()?;
-            Some((editor, source))
-        });
-
+    fn set_active_editor(
+        &mut self,
+        active: Option<(Entity<Editor>, ProjectPath)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((editor, source)) = active else {
             self.active_editor = None;
             self.active_source = None;
@@ -308,8 +307,10 @@ impl LatexCitations {
         let settings = CitationSettings::get(cx);
         if !settings.fold_environments {
             self.env_refresh_task = None;
-            clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
-            self.last_env_applied.clear();
+            if !self.last_env_applied.is_empty() {
+                clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
+                self.last_env_applied.clear();
+            }
             return;
         }
 
@@ -619,6 +620,13 @@ impl LatexCitations {
             .log_err();
         }));
     }
+}
+
+fn active_latex_editor(workspace: &Workspace, cx: &App) -> Option<(Entity<Editor>, ProjectPath)> {
+    let item = workspace.active_item(cx)?;
+    let source = source_path(item.as_ref(), cx)?;
+    let editor = item.downcast::<Editor>()?;
+    Some((editor, source))
 }
 
 fn resolve_bib_path(base: &Path, raw: &str) -> Option<PathBuf> {
