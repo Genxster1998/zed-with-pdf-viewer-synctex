@@ -2,7 +2,7 @@ pub(super) mod parser;
 
 use std::{
     any::TypeId,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,24 +15,25 @@ use editor::{
 };
 use fs::MTime;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, Global, MouseButton, Subscription, Task,
-    Window, actions,
+    App, AppContext as _, ClickEvent, Context, Entity, FontWeight, Global, MouseButton,
+    Subscription, Task, WeakEntity, Window, actions,
 };
+use language::Point;
 use project::{Project, ProjectPath};
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 use util::{ResultExt as _, paths::normalize_lexically};
-use workspace::Workspace;
+use workspace::{OpenOptions, Workspace};
 
 use self::parser::{
-    AuxLabel, BibEntry, InlineConceal, InlineContent, InlineOptions, format_citation,
-    format_environment_label, outermost_environments, parse_aux_bibcites, parse_aux_labels,
-    parse_bibliography_paths, parse_bibtex, parse_citations, parse_foldable_environments,
-    parse_inline_conceals,
+    AuxLabel, BibEntry, InlineConceal, InlineContent, InlineOptions, find_label_row,
+    format_citation, format_environment_label, outermost_environments, parse_aux_bibcites,
+    parse_aux_labels, parse_bibliography_paths, parse_bibtex, parse_citations,
+    parse_foldable_environments, parse_includes, parse_inline_conceals,
 };
-use super::latex::{MAX_SOURCE_BYTES, UPDATE_DELAY, read_source, resolve_root, source_path};
+use super::latex::{MAX_SOURCE_BYTES, UPDATE_DELAY, read_source, resolve_path, resolve_root, source_path};
 
 actions!(
     latex,
@@ -115,7 +116,7 @@ impl CitationSettings {
             .unwrap_or_default()
     }
 
-    fn get(cx: &App) -> Self {
+    pub(super) fn get(cx: &App) -> Self {
         cx.try_global::<Self>().copied().unwrap_or_default()
     }
 
@@ -137,6 +138,8 @@ impl CitationSettings {
 struct RenderedCitation {
     range: Range<usize>,
     label: SharedString,
+    tooltip: SharedString,
+    bib_target: Option<(PathBuf, u32)>,
     has_missing: bool,
     pill: bool,
 }
@@ -148,13 +151,27 @@ struct RenderedEnvironmentFold {
     pill: bool,
 }
 
+#[derive(Clone)]
+struct ParsedBufferCache {
+    text_len: usize,
+    root_source: ProjectPath,
+    citations: Vec<parser::CitationSpan>,
+    inlines: Vec<InlineConceal>,
+    bib_entries: HashMap<String, BibEntry>,
+    bib_locations: HashMap<String, (PathBuf, u32)>,
+    aux_data: AuxData,
+}
+
 pub(super) struct LatexCitations {
+    workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     active_editor: Option<Entity<Editor>>,
     active_source: Option<ProjectPath>,
     _editor_subscription: Option<Subscription>,
+    _project_subscription: Subscription,
     bib_cache: HashMap<PathBuf, (MTime, HashMap<String, BibEntry>)>,
     aux_cache: HashMap<PathBuf, (MTime, AuxData)>,
+    parsed_cache: Option<ParsedBufferCache>,
     last_applied: Vec<RenderedCitation>,
     last_env_applied: Vec<RenderedEnvironmentFold>,
     last_inline_applied: Vec<InlineConceal>,
@@ -178,13 +195,32 @@ impl LatexCitations {
         let initial_active = active_latex_editor(workspace, cx);
         let workspace_handle = cx.entity();
         let controller = cx.new(|cx: &mut Context<Self>| {
+            let project_subscription = cx.subscribe_in(&project, window, |this, _, event, _, cx| {
+                if let project::Event::WorktreeUpdatedEntries(worktree, changes) = event
+                    && this
+                        .active_source
+                        .as_ref()
+                        .is_some_and(|source| source.worktree_id == *worktree)
+                    && changes.iter().any(|(path, _, _)| {
+                        path.extension().is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("bib") || ext.eq_ignore_ascii_case("aux")
+                        })
+                    })
+                {
+                    this.parsed_cache = None;
+                    this.schedule_refresh(true, true, cx);
+                }
+            });
             let mut this = Self {
+                workspace: workspace_handle.downgrade(),
                 project,
                 active_editor: None,
                 active_source: None,
                 _editor_subscription: None,
+                _project_subscription: project_subscription,
                 bib_cache: HashMap::new(),
                 aux_cache: HashMap::new(),
+                parsed_cache: None,
                 last_applied: Vec::new(),
                 last_env_applied: Vec::new(),
                 last_inline_applied: Vec::new(),
@@ -212,7 +248,7 @@ impl LatexCitations {
             settings.conceal_citations = !settings.conceal_citations;
             cx.set_global(settings);
             settings.save(cx);
-            toggle_concealment.update(cx, |this, cx| this.schedule_refresh(false, cx));
+            toggle_concealment.update(cx, |this, cx| this.schedule_refresh(false, true, cx));
         });
 
         let toggle_pill = controller.downgrade();
@@ -222,7 +258,7 @@ impl LatexCitations {
             cx.set_global(settings);
             settings.save(cx);
             toggle_pill
-                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
 
@@ -233,7 +269,7 @@ impl LatexCitations {
             cx.set_global(settings);
             settings.save(cx);
             toggle_numeric
-                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
 
@@ -284,7 +320,7 @@ impl LatexCitations {
             cx.set_global(settings);
             settings.save(cx);
             toggle_refs
-                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
 
@@ -295,7 +331,7 @@ impl LatexCitations {
             cx.set_global(settings);
             settings.save(cx);
             toggle_headings
-                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
 
@@ -306,7 +342,7 @@ impl LatexCitations {
             cx.set_global(settings);
             settings.save(cx);
             toggle_formatting
-                .update(cx, |this, cx| this.schedule_refresh(false, cx))
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
     }
@@ -321,6 +357,7 @@ impl LatexCitations {
             self.active_editor = None;
             self.active_source = None;
             self._editor_subscription = None;
+            self.parsed_cache = None;
             self.last_applied.clear();
             self.last_env_applied.clear();
             self.last_inline_applied.clear();
@@ -337,6 +374,7 @@ impl LatexCitations {
 
         self.active_editor = Some(editor.clone());
         self.active_source = Some(source);
+        self.parsed_cache = None;
         self.last_applied.clear();
         self.last_env_applied.clear();
         self.last_inline_applied.clear();
@@ -345,16 +383,17 @@ impl LatexCitations {
             window,
             |this, _, event, _, cx| match event {
                 EditorEvent::BufferEdited | EditorEvent::Saved => {
-                    this.schedule_refresh(true, cx);
+                    this.parsed_cache = None;
+                    this.schedule_refresh(true, true, cx);
                     this.schedule_env_refresh(true, false, cx);
                 }
                 EditorEvent::SelectionsChanged { local: true } => {
-                    this.schedule_refresh(false, cx);
+                    this.schedule_refresh(false, false, cx);
                 }
                 _ => {}
             },
         ));
-        self.schedule_refresh(false, cx);
+        self.schedule_refresh(false, true, cx);
         self.schedule_env_refresh(false, false, cx);
     }
 
@@ -369,7 +408,7 @@ impl LatexCitations {
             if !self.last_env_applied.is_empty() {
                 clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
                 self.last_env_applied.clear();
-                self.schedule_refresh(false, cx);
+                self.schedule_refresh(false, false, cx);
             }
             return;
         }
@@ -434,7 +473,7 @@ impl LatexCitations {
                 }
                 if apply_environment_folds(&editor, text_len, &rendered, true, cx) {
                     this.last_env_applied = rendered;
-                    this.schedule_refresh(false, cx);
+                    this.schedule_refresh(false, false, cx);
                 }
             })
             .log_err();
@@ -474,7 +513,7 @@ impl LatexCitations {
         apply_environment_folds(&editor, text_len, &rendered, false, cx);
     }
 
-    fn schedule_refresh(&mut self, debounce: bool, cx: &mut Context<Self>) {
+    fn schedule_refresh(&mut self, debounce: bool, reparse: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.active_editor.clone() else {
             return;
         };
@@ -492,31 +531,75 @@ impl LatexCitations {
             || inline_options.headings_and_items
             || inline_options.formatting;
 
-        if !settings.conceal_citations {
-            if !self.last_applied.is_empty() {
-                clear_folds_of_type::<LatexCitationFold>(&editor, cx);
-                self.last_applied.clear();
-            }
+        if !settings.conceal_citations && !self.last_applied.is_empty() {
+            clear_folds_of_type::<LatexCitationFold>(&editor, cx);
+            self.last_applied.clear();
         }
-        if !any_inline {
-            if !self.last_inline_applied.is_empty() {
-                clear_folds_of_type::<LatexInlineFold>(&editor, cx);
-                self.last_inline_applied.clear();
-            }
+        if !any_inline && !self.last_inline_applied.is_empty() {
+            clear_folds_of_type::<LatexInlineFold>(&editor, cx);
+            self.last_inline_applied.clear();
         }
         if !settings.conceal_citations && !any_inline {
             self.refresh_task = None;
             return;
         }
 
-        let project = self.project.clone();
-        let mut bib_cache = self.bib_cache.clone();
-        let mut aux_cache = self.aux_cache.clone();
         let env_ranges = self
             .last_env_applied
             .iter()
             .map(|env| env.range.clone())
             .collect::<Vec<_>>();
+
+        // Fast path for cursor moves: reuse the cached parse results and only
+        // re-filter against the updated selection ranges.
+        if !reparse
+            && let Some(cache) = self.parsed_cache.clone()
+        {
+            let selections = editor.read_with(cx, |editor, cx| {
+                let buffer = editor.buffer().read(cx).snapshot(cx);
+                editor
+                    .selections
+                    .disjoint_anchor_ranges()
+                    .map(|range| {
+                        let start = range.start.to_offset(&buffer).0;
+                        let end = range.end.to_offset(&buffer).0;
+                        start.min(end)..start.max(end)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let (rendered_citations, rendered_inlines) =
+                build_rendered(&cache, &selections, &env_ranges, settings);
+            if self.last_applied != rendered_citations
+                && apply_citation_folds(
+                    &editor,
+                    cache.text_len,
+                    &rendered_citations,
+                    &self.workspace,
+                    cx,
+                )
+            {
+                self.last_applied = rendered_citations;
+            }
+            if self.last_inline_applied != rendered_inlines
+                && apply_inline_folds(
+                    &editor,
+                    cache.text_len,
+                    &rendered_inlines,
+                    &self.workspace,
+                    &self.project,
+                    &cache.root_source,
+                    cx,
+                )
+            {
+                self.last_inline_applied = rendered_inlines;
+            }
+            return;
+        }
+
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        let mut bib_cache = self.bib_cache.clone();
+        let mut aux_cache = self.aux_cache.clone();
 
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
@@ -545,7 +628,7 @@ impl LatexCitations {
 
                 let Some(text) = text else {
                     return Ok::<_, anyhow::Error>((
-                        0usize,
+                        None,
                         Vec::new(),
                         Vec::new(),
                         bib_cache,
@@ -554,7 +637,7 @@ impl LatexCitations {
                 };
                 let text_len = text.len();
 
-                let spans = if settings.conceal_citations {
+                let citations = if settings.conceal_citations {
                     cx.background_spawn({
                         let text = text.clone();
                         async move { parse_citations(&text) }
@@ -564,12 +647,14 @@ impl LatexCitations {
                     Vec::new()
                 };
 
-                let needs_bib = !spans.is_empty();
-                let needs_aux =
-                    (settings.numeric_citations && !spans.is_empty()) || inline_options.references;
+                let needs_bib = !citations.is_empty();
+                let needs_aux = (settings.numeric_citations && !citations.is_empty())
+                    || inline_options.references;
 
                 let mut merged_entries: HashMap<String, BibEntry> = HashMap::new();
+                let mut bib_locations: HashMap<String, (PathBuf, u32)> = HashMap::new();
                 let mut aux_data = AuxData::default();
+                let mut root_source = source.clone();
 
                 if (needs_bib || needs_aux)
                     && let Some(fs) = project.read_with(cx, |project, _| {
@@ -579,6 +664,7 @@ impl LatexCitations {
                     let root = resolve_root(&project, source.clone(), None, cx)
                         .await
                         .unwrap_or_else(|_| source.clone());
+                    root_source = root.clone();
                     let root_text = if root == source {
                         text.clone()
                     } else {
@@ -635,11 +721,12 @@ impl LatexCitations {
                             bib_cache.insert(bib_path.clone(), (metadata.mtime, parsed));
                         }
                         if let Some((_, cached)) = bib_cache.get(&bib_path) {
-                            merged_entries.extend(
-                                cached
-                                    .iter()
-                                    .map(|(key, value)| (key.clone(), value.clone())),
-                            );
+                            for (key, value) in cached {
+                                bib_locations
+                                    .entry(key.clone())
+                                    .or_insert_with(|| (bib_path.clone(), value.row));
+                                merged_entries.insert(key.clone(), value.clone());
+                            }
                         }
                     }
 
@@ -672,61 +759,30 @@ impl LatexCitations {
                     }
                 }
 
-                let citation_ranges = spans
-                    .iter()
-                    .map(|span| span.range.clone())
-                    .collect::<Vec<_>>();
-
-                let rendered_citations = spans
-                    .into_iter()
-                    .filter(|span| {
-                        !selections.iter().any(|selection| {
-                            selection.start <= span.range.end
-                                && selection.end >= span.range.start
-                        }) && !env_ranges.iter().any(|env| {
-                            span.range.start < env.end && span.range.end > env.start
-                        })
-                    })
-                    .map(|span| {
-                        let (label, has_missing) = format_citation(
-                            &span,
-                            &merged_entries,
-                            &aux_data.bibcites,
-                            settings.numeric_citations,
-                        );
-                        RenderedCitation {
-                            range: span.range,
-                            label: label.into(),
-                            has_missing,
-                            pill: settings.citation_pill,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-
-                let rendered_inlines = if any_inline {
-                    let labels = aux_data.labels;
+                let inlines = if any_inline {
+                    let labels = aux_data.labels.clone();
                     cx.background_spawn(async move {
                         parse_inline_conceals(&text, inline_options, &labels)
-                            .into_iter()
-                            .filter(|item| {
-                                !selections.iter().any(|selection| {
-                                    selection.start <= item.range.end
-                                        && selection.end >= item.range.start
-                                }) && !citation_ranges.iter().any(|cite| {
-                                    item.range.start < cite.end && item.range.end > cite.start
-                                }) && !env_ranges.iter().any(|env| {
-                                    item.range.start < env.end && item.range.end > env.start
-                                })
-                            })
-                            .collect::<Vec<_>>()
                     })
                     .await
                 } else {
                     Vec::new()
                 };
 
-                Ok((
+                let cache = ParsedBufferCache {
                     text_len,
+                    root_source,
+                    citations,
+                    inlines,
+                    bib_entries: merged_entries,
+                    bib_locations,
+                    aux_data,
+                };
+                let (rendered_citations, rendered_inlines) =
+                    build_rendered(&cache, &selections, &env_ranges, settings);
+
+                Ok((
+                    Some(cache),
                     rendered_citations,
                     rendered_inlines,
                     bib_cache,
@@ -735,7 +791,7 @@ impl LatexCitations {
             }
             .await;
 
-            let Some((text_len, rendered, rendered_inlines, new_bib_cache, new_aux_cache)) =
+            let Some((cache, rendered, rendered_inlines, new_bib_cache, new_aux_cache)) =
                 result.log_err()
             else {
                 return;
@@ -746,13 +802,28 @@ impl LatexCitations {
                 if this.active_editor.as_ref() != Some(&editor) {
                     return;
                 }
+                let Some(cache) = cache else {
+                    this.parsed_cache = None;
+                    return;
+                };
+                let text_len = cache.text_len;
+                let root_source = cache.root_source.clone();
+                this.parsed_cache = Some(cache);
                 if this.last_applied != rendered
-                    && apply_citation_folds(&editor, text_len, &rendered, cx)
+                    && apply_citation_folds(&editor, text_len, &rendered, &workspace, cx)
                 {
                     this.last_applied = rendered;
                 }
                 if this.last_inline_applied != rendered_inlines
-                    && apply_inline_folds(&editor, text_len, &rendered_inlines, cx)
+                    && apply_inline_folds(
+                        &editor,
+                        text_len,
+                        &rendered_inlines,
+                        &workspace,
+                        &project,
+                        &root_source,
+                        cx,
+                    )
                 {
                     this.last_inline_applied = rendered_inlines;
                 }
@@ -760,6 +831,165 @@ impl LatexCitations {
             .log_err();
         }));
     }
+}
+
+fn build_rendered(
+    cache: &ParsedBufferCache,
+    selections: &[Range<usize>],
+    env_ranges: &[Range<usize>],
+    settings: CitationSettings,
+) -> (Vec<RenderedCitation>, Vec<InlineConceal>) {
+    let citation_ranges = cache
+        .citations
+        .iter()
+        .map(|span| span.range.clone())
+        .collect::<Vec<_>>();
+
+    let rendered_citations = cache
+        .citations
+        .iter()
+        .filter(|span| {
+            !selections.iter().any(|selection| {
+                selection.start <= span.range.end && selection.end >= span.range.start
+            }) && !env_ranges
+                .iter()
+                .any(|env| span.range.start < env.end && span.range.end > env.start)
+        })
+        .map(|span| {
+            let (label, has_missing) = format_citation(
+                span,
+                &cache.bib_entries,
+                &cache.aux_data.bibcites,
+                settings.numeric_citations,
+            );
+            let bib_target = span
+                .keys
+                .first()
+                .and_then(|key| cache.bib_locations.get(key).cloned());
+            let keys_joined = span.keys.join(", ");
+            let tooltip = if bib_target.is_some() {
+                format!("{keys_joined} · Click to edit · Cmd+click to open .bib")
+            } else if has_missing {
+                format!("{keys_joined} · missing BibTeX entry · Click to edit")
+            } else {
+                format!("{keys_joined} · Click to edit")
+            };
+            RenderedCitation {
+                range: span.range.clone(),
+                label: label.into(),
+                tooltip: tooltip.into(),
+                bib_target,
+                has_missing,
+                pill: settings.citation_pill,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let rendered_inlines = cache
+        .inlines
+        .iter()
+        .filter(|item| {
+            !selections.iter().any(|selection| {
+                selection.start <= item.range.end && selection.end >= item.range.start
+            }) && !citation_ranges
+                .iter()
+                .any(|cite| item.range.start < cite.end && item.range.end > cite.start)
+                && !env_ranges
+                    .iter()
+                    .any(|env| item.range.start < env.end && item.range.end > env.start)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+
+    (rendered_citations, rendered_inlines)
+}
+
+fn jump_to_bib_target(
+    workspace: &WeakEntity<Workspace>,
+    path: PathBuf,
+    row: u32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    let open = workspace.update(cx, |workspace, cx| {
+        workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let Some(editor) = open.await?.downcast::<Editor>() {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.go_to_singleton_buffer_point(Point::new(row, 0), window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+}
+
+fn jump_to_label(
+    workspace: &WeakEntity<Workspace>,
+    project: &Entity<Project>,
+    root: ProjectPath,
+    target_key: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    let project = project.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let mut visited = HashSet::new();
+            let mut stack = vec![(root, 0usize)];
+            while let Some((path, depth)) = stack.pop() {
+                if visited.len() >= 256 || !visited.insert(path.clone()) {
+                    continue;
+                }
+                let Ok(text) = read_source(&project, &path, cx).await else {
+                    continue;
+                };
+                if let Some(row) = find_label_row(&text, &target_key) {
+                    let open = workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.open_path(path, None, true, window, cx)
+                    })?;
+                    if let Some(editor) = open.await?.downcast::<Editor>() {
+                        editor.update_in(cx, |editor, window, cx| {
+                            editor.go_to_singleton_buffer_point(Point::new(row, 0), window, cx);
+                        })?;
+                    }
+                    return anyhow::Ok(());
+                }
+                if depth < 32 {
+                    let includes = parse_includes(&text);
+                    let children = project.read_with(cx, |project, cx| {
+                        let base = project.absolute_path(&path, cx)?;
+                        let parent = base.parent()?;
+                        let mut resolved = Vec::new();
+                        for include in includes {
+                            if let Some(child_abs) = resolve_path(parent, &include)
+                                && let Some(child_path) = project.find_project_path(child_abs, cx)
+                            {
+                                resolved.push(child_path);
+                            }
+                        }
+                        Some(resolved)
+                    });
+                    if let Some(children) = children {
+                        for child in children {
+                            if !visited.contains(&child) {
+                                stack.push((child, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
 }
 
 fn active_latex_editor(workspace: &Workspace, cx: &App) -> Option<(Entity<Editor>, ProjectPath)> {
@@ -875,6 +1105,7 @@ fn apply_environment_folds(
                                     .rounded_xs()
                             })
                             .cursor_pointer()
+                            .tooltip(Tooltip::text("Click to expand"))
                             .child(label.clone())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {
@@ -916,6 +1147,7 @@ fn apply_citation_folds(
     editor: &Entity<Editor>,
     expected_len: usize,
     citations: &[RenderedCitation],
+    workspace: &WeakEntity<Workspace>,
     cx: &mut App,
 ) -> bool {
     let type_id = TypeId::of::<LatexCitationFold>();
@@ -951,13 +1183,18 @@ fn apply_citation_folds(
                     buffer_snapshot.anchor_after(MultiBufferOffset(citation.range.start))
                         ..buffer_snapshot.anchor_before(MultiBufferOffset(citation.range.end));
                 let label = citation.label.clone();
+                let tooltip = citation.tooltip.clone();
+                let bib_target = citation.bib_target.clone();
                 let has_missing = citation.has_missing;
                 let pill = citation.pill;
                 let editor_weak = editor_weak.clone();
+                let workspace = workspace.clone();
 
                 let placeholder = FoldPlaceholder {
                     render: Arc::new(move |fold_id, fold_range, cx| {
                         let editor_weak = editor_weak.clone();
+                        let workspace = workspace.clone();
+                        let bib_target = bib_target.clone();
                         let font = ThemeSettings::get_global(cx).buffer_font.clone();
                         let base_color = if has_missing {
                             cx.theme().status().warning
@@ -986,9 +1223,17 @@ fn apply_citation_folds(
                                     .rounded_xs()
                             })
                             .cursor_pointer()
+                            .tooltip(Tooltip::text(tooltip.clone()))
                             .child(label.clone())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |event: &ClickEvent, window, cx| {
+                                if event.modifiers().secondary(cx)
+                                    && let Some((path, row)) = bib_target.clone()
+                                {
+                                    jump_to_bib_target(&workspace, path, row, window, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 editor_weak
                                     .update(cx, |editor, cx| {
                                         editor.unfold_ranges(
@@ -1027,6 +1272,9 @@ fn apply_inline_folds(
     editor: &Entity<Editor>,
     expected_len: usize,
     items: &[InlineConceal],
+    workspace: &WeakEntity<Workspace>,
+    project: &Entity<Project>,
+    root_source: &ProjectPath,
     cx: &mut App,
 ) -> bool {
     let type_id = TypeId::of::<LatexInlineFold>();
@@ -1063,13 +1311,26 @@ fn apply_inline_folds(
                         ..buffer_snapshot.anchor_before(MultiBufferOffset(item.range.end));
                 let content = item.content.clone();
                 let editor_weak = editor_weak.clone();
+                let workspace = workspace.clone();
+                let project = project.clone();
+                let root_source = root_source.clone();
 
                 let placeholder = FoldPlaceholder {
                     render: Arc::new(move |fold_id, fold_range, cx| {
                         let editor_weak = editor_weak.clone();
+                        let workspace = workspace.clone();
+                        let project = project.clone();
+                        let root_source = root_source.clone();
                         let font = ThemeSettings::get_global(cx).buffer_font.clone();
+                        let mut ref_target: Option<String> = None;
                         let element = match &content {
-                            InlineContent::Reference { label, has_missing } => {
+                            InlineContent::Reference {
+                                label,
+                                keys,
+                                page,
+                                has_missing,
+                            } => {
+                                ref_target = keys.first().cloned();
                                 let base_color = if *has_missing {
                                     cx.theme().status().warning
                                 } else {
@@ -1085,6 +1346,20 @@ fn apply_inline_folds(
                                         })
                                         .unwrap_or_else(|| cx.theme().status().success)
                                 };
+                                let keys_joined = keys.join(", ");
+                                let tooltip = match (has_missing, page) {
+                                    (true, _) => {
+                                        format!("{keys_joined} · undefined label · Click to edit")
+                                    }
+                                    (false, Some(page)) => {
+                                        format!(
+                                            "{keys_joined} · p. {page} · Click to edit · Cmd+click to jump"
+                                        )
+                                    }
+                                    (false, None) => {
+                                        format!("{keys_joined} · Click to edit · Cmd+click to jump")
+                                    }
+                                };
                                 div()
                                     .id(fold_id)
                                     .font(font)
@@ -1093,6 +1368,7 @@ fn apply_inline_folds(
                                     .hover(|style| style.bg(base_color.opacity(0.22)))
                                     .px(px(2.))
                                     .rounded_xs()
+                                    .tooltip(Tooltip::text(tooltip))
                                     .child(SharedString::from(label.clone()))
                             }
                             InlineContent::Heading {
@@ -1169,7 +1445,21 @@ fn apply_inline_folds(
                         element
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |event: &ClickEvent, window, cx| {
+                                if event.modifiers().secondary(cx)
+                                    && let Some(target_key) = ref_target.clone()
+                                {
+                                    jump_to_label(
+                                        &workspace,
+                                        &project,
+                                        root_source.clone(),
+                                        target_key,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 editor_weak
                                     .update(cx, |editor, cx| {
                                         editor.unfold_ranges(

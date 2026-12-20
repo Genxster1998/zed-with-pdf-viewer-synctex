@@ -34,6 +34,8 @@ pub(crate) struct StyledRun {
 pub(crate) enum InlineContent {
     Reference {
         label: String,
+        keys: Vec<String>,
+        page: Option<String>,
         has_missing: bool,
     },
     Heading {
@@ -109,6 +111,7 @@ pub(crate) struct CitationSpan {
 pub(crate) struct BibEntry {
     pub authors: Vec<String>,
     pub year: Option<String>,
+    pub row: u32,
 }
 
 pub(crate) fn parse_citations(text: &str) -> Vec<CitationSpan> {
@@ -712,9 +715,17 @@ pub(crate) fn parse_includes(text: &str) -> Vec<String> {
 pub(crate) fn parse_bibtex(text: &str) -> HashMap<String, BibEntry> {
     let mut entries = HashMap::new();
     let mut cursor = 0;
+    let mut counted_until = 0usize;
+    let mut current_row = 0u32;
 
     while let Some(relative) = text[cursor..].find('@') {
         let at_pos = cursor + relative;
+        current_row += text.as_bytes()[counted_until..at_pos]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count() as u32;
+        counted_until = at_pos;
+        let entry_row = current_row;
         let after_at = &text[at_pos + 1..];
         let type_len = after_at
             .bytes()
@@ -766,7 +777,14 @@ pub(crate) fn parse_bibtex(text: &str) -> HashMap<String, BibEntry> {
             .and_then(|value| extract_year(value))
             .or_else(|| fields.get("date").and_then(|value| extract_year(value)));
 
-        entries.insert(key.to_owned(), BibEntry { authors, year });
+        entries.insert(
+            key.to_owned(),
+            BibEntry {
+                authors,
+                year,
+                row: entry_row,
+            },
+        );
     }
 
     entries
@@ -1550,9 +1568,18 @@ pub(crate) fn parse_inline_conceals(
                 .collect();
             if !keys.is_empty() {
                 let (label, has_missing) = format_reference(name, &keys, labels);
+                let page = keys
+                    .first()
+                    .and_then(|key| labels.get(*key))
+                    .and_then(|entry| entry.page.clone());
                 conceals.push(InlineConceal {
                     range: start..end,
-                    content: InlineContent::Reference { label, has_missing },
+                    content: InlineContent::Reference {
+                        label,
+                        keys: keys.into_iter().map(str::to_owned).collect(),
+                        page,
+                        has_missing,
+                    },
                 });
                 cursor = end;
                 continue;
@@ -1880,6 +1907,71 @@ fn collect_styled_runs(raw: &str, style: ActiveStyle, output: &mut Vec<StyledRun
     true
 }
 
+pub(crate) fn find_label_row(text: &str, target_key: &str) -> Option<u32> {
+    let mut cursor = 0;
+    let counted_until = 0usize;
+    let mut row = 0u32;
+    let mut verbatim_end: Option<&'static str> = None;
+
+    while cursor < text.len() {
+        if let Some(closing) = verbatim_end {
+            match text[cursor..].find(closing) {
+                Some(found) => {
+                    cursor += found + closing.len();
+                    verbatim_end = None;
+                }
+                None => break,
+            }
+            continue;
+        }
+        let Some(relative) = text[cursor..].find(['%', '\\']) else {
+            break;
+        };
+        let start = cursor + relative;
+        let slice = &text[start..];
+        if slice.starts_with('%') {
+            cursor = slice
+                .find('\n')
+                .map_or(text.len(), |newline| start + newline + 1);
+            continue;
+        }
+        let after_slash = &slice[1..];
+        let name_len = after_slash
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        if name_len == 0 {
+            let step = after_slash.chars().next().map_or(0, char::len_utf8);
+            cursor = start + 1 + step;
+            continue;
+        }
+        let name = &after_slash[..name_len];
+        let position = start + 1 + name_len;
+        if name == "begin"
+            && let Some((env_raw, env_end)) = read_group(text, position, '{', '}')
+        {
+            verbatim_end = verbatim_closer(env_raw.trim());
+            cursor = env_end;
+            continue;
+        }
+        if name == "label"
+            && let Some((key_raw, end)) = read_group(text, position, '{', '}')
+        {
+            if key_raw.trim() == target_key {
+                row += text.as_bytes()[counted_until..start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count() as u32;
+                return Some(row);
+            }
+            cursor = end;
+            continue;
+        }
+        cursor = position;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,19 +2154,19 @@ See \cref{fig:arch}, \eqref{eq:loss}, \pageref{sec:intro}, and \ref{missing:key}
         )));
         assert!(items.iter().any(|item| matches!(
             &item.content,
-            InlineContent::Reference { label, has_missing: false } if label == "Fig. 2"
+            InlineContent::Reference { label, has_missing: false, .. } if label == "Fig. 2"
         )));
         assert!(items.iter().any(|item| matches!(
             &item.content,
-            InlineContent::Reference { label, has_missing: false } if label == "(3)"
+            InlineContent::Reference { label, has_missing: false, .. } if label == "(3)"
         )));
         assert!(items.iter().any(|item| matches!(
             &item.content,
-            InlineContent::Reference { label, has_missing: false } if label == "p. 1"
+            InlineContent::Reference { label, has_missing: false, .. } if label == "p. 1"
         )));
         assert!(items.iter().any(|item| matches!(
             &item.content,
-            InlineContent::Reference { label, has_missing: true } if label == "?missing:key"
+            InlineContent::Reference { label, has_missing: true, .. } if label == "?missing:key"
         )));
         assert!(items.iter().any(|item| matches!(
             &item.content,

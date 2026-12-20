@@ -1,18 +1,27 @@
 use std::collections::HashSet;
 
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement, Render,
-    Subscription, Task, WeakEntity, Window, div,
+    Action as _, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement,
+    Render, Subscription, Task, WeakEntity, Window, div,
 };
 use pdf_viewer::PdfView;
 use project::{Project, ProjectPath};
-use ui::{Label, LabelSize, Tooltip, prelude::*};
+use ui::{
+    Button, ContextMenu, ContextMenuEntry, IconPosition, LabelSize, PopoverMenu, Tooltip,
+    prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{HideStatusItem, ItemHandle, StatusItemView, Workspace};
 
 use super::{
     latex::{UPDATE_DELAY, build_or_preview, read_source, resolve_path, resolve_root, source_path},
-    latex_citations::parser::{count_latex_words, parse_includes},
+    latex_citations::{
+        CitationSettings, FoldEnvironmentAtCursor, ToggleCitationConcealment, ToggleCitationPill,
+        ToggleEnvironmentFoldLineCount, ToggleEnvironmentFoldPill, ToggleEnvironmentFolds,
+        ToggleFormattingConcealment, ToggleHeadingAndItemConcealment, ToggleNumericCitations,
+        ToggleReferenceConcealment,
+        parser::{count_latex_words, parse_includes},
+    },
 };
 
 const MAX_FILES: usize = 256;
@@ -181,24 +190,113 @@ impl Render for LatexStatus {
             text.push_str(&format!(" · {} {unit}", format_with_commas(pages)));
         }
 
-        div()
-            .id("latex-word-count")
-            .cursor_pointer()
-            .tooltip(Tooltip::text("LaTeX word count (click to open PDF preview)"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                let Some(source) = this.active_source.clone() else {
-                    return;
-                };
-                if let Some(workspace) = this.workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        let pane = workspace.active_pane().clone();
-                        build_or_preview(workspace, source, pane, false, window, cx);
-                    });
-                }
-            }))
-            .child(Label::new(text).size(LabelSize::Small))
+        let workspace = self.workspace.clone();
+        let active_source = self.active_source.clone();
+
+        PopoverMenu::new("latex-status-menu")
+            .trigger(
+                Button::new("latex-status-trigger", text)
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text("LaTeX options & PDF preview")),
+            )
+            .anchor(gpui::Anchor::BottomRight)
+            .menu(move |window, cx| {
+                let workspace = workspace.clone();
+                let active_source = active_source.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, cx| {
+                    let settings = CitationSettings::get(cx);
+                    menu = menu
+                        .item(ContextMenuEntry::new("Open PDF Preview").handler({
+                            let workspace = workspace.clone();
+                            let active_source = active_source.clone();
+                            move |window, cx| {
+                                if let (Some(workspace), Some(source)) =
+                                    (workspace.upgrade(), active_source.clone())
+                                {
+                                    workspace.update(cx, |workspace, cx| {
+                                        let pane = workspace.active_pane().clone();
+                                        build_or_preview(workspace, source, pane, false, window, cx);
+                                    });
+                                }
+                            }
+                        }))
+                        .separator()
+                        .item(toggle_entry(
+                            "Conceal Citations",
+                            settings.conceal_citations,
+                            ToggleCitationConcealment,
+                        ))
+                        .item(toggle_entry(
+                            "Citation Pill",
+                            settings.citation_pill,
+                            ToggleCitationPill,
+                        ))
+                        .item(toggle_entry(
+                            "Numeric Citations",
+                            settings.numeric_citations,
+                            ToggleNumericCitations,
+                        ))
+                        .separator()
+                        .item(toggle_entry(
+                            "Conceal References",
+                            settings.conceal_references,
+                            ToggleReferenceConcealment,
+                        ))
+                        .item(toggle_entry(
+                            "Conceal Headings & Items",
+                            settings.conceal_headings_and_items,
+                            ToggleHeadingAndItemConcealment,
+                        ))
+                        .item(toggle_entry(
+                            "Conceal Formatting",
+                            settings.conceal_formatting,
+                            ToggleFormattingConcealment,
+                        ))
+                        .separator()
+                        .item(toggle_entry(
+                            "Fold Tables / Figures / TikZ",
+                            settings.fold_environments,
+                            ToggleEnvironmentFolds,
+                        ))
+                        .item(toggle_entry(
+                            "Fold Label Pill",
+                            settings.fold_env_pill,
+                            ToggleEnvironmentFoldPill,
+                        ))
+                        .item(toggle_entry(
+                            "Fold Line Count",
+                            settings.fold_env_line_count,
+                            ToggleEnvironmentFoldLineCount,
+                        ))
+                        .item(
+                            ContextMenuEntry::new("Fold Environment at Cursor")
+                                .action(FoldEnvironmentAtCursor.boxed_clone())
+                                .handler(|window, cx| {
+                                    window.dispatch_action(
+                                        FoldEnvironmentAtCursor.boxed_clone(),
+                                        cx,
+                                    );
+                                }),
+                        );
+                    menu
+                }))
+            })
             .into_any_element()
     }
+}
+
+fn toggle_entry<A: gpui::Action + Clone>(
+    label: impl Into<SharedString>,
+    enabled: bool,
+    action: A,
+) -> ContextMenuEntry {
+    let boxed = action.boxed_clone();
+    ContextMenuEntry::new(label)
+        .toggleable(IconPosition::Start, enabled)
+        .action(boxed)
+        .handler(move |window, cx| {
+            window.dispatch_action(action.boxed_clone(), cx);
+        })
 }
 
 impl StatusItemView for LatexStatus {
