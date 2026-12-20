@@ -11,7 +11,7 @@ use std::{
 use db::kvp::GlobalKeyValueStore;
 use editor::{
     Anchor, Editor, EditorEvent, MultiBufferOffset, ToOffset as _,
-    display_map::{Crease, FoldPlaceholder},
+    display_map::{Crease, FoldId, FoldPlaceholder},
 };
 use fs::MTime;
 use gpui::{
@@ -58,6 +58,10 @@ actions!(
         ToggleHeadingAndItemConcealment,
         /// Toggle inline rendering of short single-line \textbf, \textit, \emph, \texttt, and \underline spans.
         ToggleFormattingConcealment,
+        /// Toggle prose and math symbol swaps (dashes, ellipses, escaped punctuation, Greek letters, arrows).
+        ToggleSymbolConcealment,
+        /// Unfold all LaTeX table, figure, and TikZ environment folds.
+        UnfoldAllEnvironments,
     ]
 );
 
@@ -67,6 +71,19 @@ const MAX_SUPPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 struct LatexCitationFold;
 struct LatexEnvironmentFold;
 struct LatexInlineFold;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LatexDiagnostics {
+    pub unresolved_count: usize,
+}
+
+impl Global for LatexDiagnostics {}
+
+impl LatexDiagnostics {
+    pub(super) fn get(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Default)]
 struct AuxData {
@@ -86,6 +103,7 @@ pub(super) struct CitationSettings {
     pub conceal_references: bool,
     pub conceal_headings_and_items: bool,
     pub conceal_formatting: bool,
+    pub conceal_symbols: bool,
 }
 
 impl Default for CitationSettings {
@@ -100,6 +118,7 @@ impl Default for CitationSettings {
             conceal_references: true,
             conceal_headings_and_items: true,
             conceal_formatting: true,
+            conceal_symbols: false,
         }
     }
 }
@@ -345,6 +364,28 @@ impl LatexCitations {
                 .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
                 .log_err();
         });
+
+        let toggle_symbols = controller.downgrade();
+        workspace.register_action(move |_, _: &ToggleSymbolConcealment, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.conceal_symbols = !settings.conceal_symbols;
+            cx.set_global(settings);
+            settings.save(cx);
+            toggle_symbols
+                .update(cx, |this, cx| this.schedule_refresh(false, true, cx))
+                .log_err();
+        });
+
+        let unfold_all_envs = controller.downgrade();
+        workspace.register_action(move |_, _: &UnfoldAllEnvironments, _, cx| {
+            let mut settings = CitationSettings::get(cx);
+            settings.fold_environments = false;
+            cx.set_global(settings);
+            settings.save(cx);
+            unfold_all_envs
+                .update(cx, |this, cx| this.unfold_all_environments(cx))
+                .log_err();
+        });
     }
 
     fn set_active_editor(
@@ -505,12 +546,27 @@ impl LatexCitations {
         else {
             return;
         };
-        let rendered = vec![RenderedEnvironmentFold {
+        let entry = RenderedEnvironmentFold {
             label: format_environment_label(&target, settings.fold_env_line_count).into(),
-            range: target.range,
+            range: target.range.clone(),
             pill: settings.fold_env_pill,
-        }];
-        apply_environment_folds(&editor, text_len, &rendered, false, cx);
+        };
+        let rendered = vec![entry.clone()];
+        if apply_environment_folds(&editor, text_len, &rendered, false, cx) {
+            self.last_env_applied
+                .retain(|existing| existing.range.end <= entry.range.start || existing.range.start >= entry.range.end);
+            self.last_env_applied.push(entry);
+            self.schedule_refresh(false, false, cx);
+        }
+    }
+
+    fn unfold_all_environments(&mut self, cx: &mut Context<Self>) {
+        self.env_refresh_task = None;
+        if let Some(editor) = self.active_editor.clone() {
+            clear_folds_of_type::<LatexEnvironmentFold>(&editor, cx);
+            self.last_env_applied.clear();
+            self.schedule_refresh(false, false, cx);
+        }
     }
 
     fn schedule_refresh(&mut self, debounce: bool, reparse: bool, cx: &mut Context<Self>) {
@@ -526,10 +582,12 @@ impl LatexCitations {
             references: settings.conceal_references,
             headings_and_items: settings.conceal_headings_and_items,
             formatting: settings.conceal_formatting,
+            symbols: settings.conceal_symbols,
         };
         let any_inline = inline_options.references
             || inline_options.headings_and_items
-            || inline_options.formatting;
+            || inline_options.formatting
+            || inline_options.symbols;
 
         if !settings.conceal_citations && !self.last_applied.is_empty() {
             clear_folds_of_type::<LatexCitationFold>(&editor, cx);
@@ -674,22 +732,29 @@ impl LatexCitations {
                     let (bib_paths, aux_path) = project.read_with(cx, |project, cx| {
                         let source_abs = project.absolute_path(&source, cx);
                         let root_abs = project.absolute_path(&root, cx);
-                        let base = root_abs
-                            .as_deref()
-                            .and_then(Path::parent)
-                            .or_else(|| source_abs.as_deref().and_then(Path::parent));
+                        let mut bases = Vec::new();
+                        if let Some(root_parent) = root_abs.as_deref().and_then(Path::parent) {
+                            bases.push(root_parent);
+                        }
+                        if let Some(source_parent) = source_abs.as_deref().and_then(Path::parent)
+                            && !bases.contains(&source_parent)
+                        {
+                            bases.push(source_parent);
+                        }
 
                         let mut bib_paths = Vec::new();
-                        if needs_bib && let Some(base) = base {
+                        if needs_bib && !bases.is_empty() {
                             let mut raw_paths = parse_bibliography_paths(&root_text);
                             if root != source {
                                 raw_paths.extend(parse_bibliography_paths(&text));
                             }
                             for raw in raw_paths {
-                                if let Some(resolved) = resolve_bib_path(base, &raw)
-                                    && !bib_paths.contains(&resolved)
-                                {
-                                    bib_paths.push(resolved);
+                                for base in &bases {
+                                    if let Some(resolved) = resolve_bib_path(base, &raw)
+                                        && !bib_paths.contains(&resolved)
+                                    {
+                                        bib_paths.push(resolved);
+                                    }
                                 }
                             }
                         }
@@ -804,8 +869,13 @@ impl LatexCitations {
                 }
                 let Some(cache) = cache else {
                     this.parsed_cache = None;
+                    cx.set_global(LatexDiagnostics::default());
                     return;
                 };
+                let unresolved_count = count_unresolved(&cache);
+                if LatexDiagnostics::get(cx).unresolved_count != unresolved_count {
+                    cx.set_global(LatexDiagnostics { unresolved_count });
+                }
                 let text_len = cache.text_len;
                 let root_source = cache.root_source.clone();
                 this.parsed_cache = Some(cache);
@@ -1032,22 +1102,53 @@ fn clear_folds_of_type<T: 'static>(editor: &Entity<Editor>, cx: &mut App) {
     editor.update(cx, |_, cx| cx.notify());
 }
 
-fn apply_environment_folds(
+fn count_unresolved(cache: &ParsedBufferCache) -> usize {
+    let missing_citations = cache
+        .citations
+        .iter()
+        .filter(|span| span.keys.iter().any(|key| !cache.bib_entries.contains_key(key)))
+        .count();
+    let missing_refs = cache
+        .inlines
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.content,
+                InlineContent::Reference {
+                    has_missing: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    missing_citations + missing_refs
+}
+
+fn sync_folds<T: 'static, Item>(
     editor: &Entity<Editor>,
     expected_len: usize,
-    folds: &[RenderedEnvironmentFold],
+    items: &[Item],
     replace_existing: bool,
+    item_range: impl Fn(&Item) -> Range<usize>,
+    render_item: impl Fn(&Item, FoldId, Range<Anchor>, WeakEntity<Editor>, &mut App) -> AnyElement
+        + Send
+        + Sync
+        + 'static,
     cx: &mut App,
-) -> bool {
-    let type_id = TypeId::of::<LatexEnvironmentFold>();
+) -> bool
+where
+    Item: Clone + Send + Sync + 'static,
+{
+    let type_id = TypeId::of::<T>();
     let display_map = editor.read(cx).display_map.clone();
     let editor_weak = editor.downgrade();
+    let render_item = Arc::new(render_item);
 
     let applied = display_map.update(cx, |display_map, cx| {
         let snapshot = display_map.snapshot(cx);
         let buffer_snapshot = snapshot.buffer_snapshot();
         let buffer_len = buffer_snapshot.len().0;
-        if buffer_len != expected_len && !folds.is_empty() {
+        if buffer_len != expected_len && !items.is_empty() {
             return false;
         }
 
@@ -1064,64 +1165,23 @@ fn apply_environment_folds(
             }
         }
 
-        let creases = folds
+        let creases = items
             .iter()
-            .filter_map(|env_fold| {
-                if env_fold.range.end > buffer_len || env_fold.range.start >= env_fold.range.end {
+            .filter_map(|item| {
+                let raw_range = item_range(item);
+                if raw_range.end > buffer_len || raw_range.start >= raw_range.end {
                     return None;
                 }
                 let range: Range<Anchor> =
-                    buffer_snapshot.anchor_after(MultiBufferOffset(env_fold.range.start))
-                        ..buffer_snapshot.anchor_before(MultiBufferOffset(env_fold.range.end));
-                let label = env_fold.label.clone();
-                let pill = env_fold.pill;
+                    buffer_snapshot.anchor_after(MultiBufferOffset(raw_range.start))
+                        ..buffer_snapshot.anchor_before(MultiBufferOffset(raw_range.end));
+                let item = item.clone();
                 let editor_weak = editor_weak.clone();
+                let render_item = render_item.clone();
 
                 let placeholder = FoldPlaceholder {
                     render: Arc::new(move |fold_id, fold_range, cx| {
-                        let editor_weak = editor_weak.clone();
-                        let font = ThemeSettings::get_global(cx).buffer_font.clone();
-                        let base_color = cx
-                            .theme()
-                            .syntax()
-                            .style_for_name("type")
-                            .and_then(|style| style.color)
-                            .or_else(|| {
-                                cx.theme()
-                                    .syntax()
-                                    .style_for_name("keyword")
-                                    .and_then(|style| style.color)
-                            })
-                            .unwrap_or_else(|| cx.theme().colors().text_muted);
-
-                        div()
-                            .id(fold_id)
-                            .font(font)
-                            .text_color(base_color)
-                            .when(pill, |this| {
-                                this.bg(base_color.opacity(0.12))
-                                    .hover(|style| style.bg(base_color.opacity(0.20)))
-                                    .px(px(4.))
-                                    .rounded_xs()
-                            })
-                            .cursor_pointer()
-                            .tooltip(Tooltip::text("Click to expand"))
-                            .child(label.clone())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                editor_weak
-                                    .update(cx, |editor, cx| {
-                                        editor.unfold_ranges(
-                                            &[fold_range.start..fold_range.end],
-                                            true,
-                                            false,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    })
-                                    .log_err();
-                            })
-                            .into_any_element()
+                        render_item(&item, fold_id, fold_range, editor_weak.clone(), cx)
                     }),
                     constrain_width: false,
                     merge_adjacent: false,
@@ -1143,6 +1203,64 @@ fn apply_environment_folds(
     applied
 }
 
+fn unfold_range(editor_weak: &WeakEntity<Editor>, fold_range: Range<Anchor>, cx: &mut App) {
+    editor_weak
+        .update(cx, |editor, cx| {
+            editor.unfold_ranges(&[fold_range.start..fold_range.end], true, false, cx);
+            cx.stop_propagation();
+        })
+        .log_err();
+}
+
+fn apply_environment_folds(
+    editor: &Entity<Editor>,
+    expected_len: usize,
+    folds: &[RenderedEnvironmentFold],
+    replace_existing: bool,
+    cx: &mut App,
+) -> bool {
+    sync_folds::<LatexEnvironmentFold, _>(
+        editor,
+        expected_len,
+        folds,
+        replace_existing,
+        |env_fold| env_fold.range.clone(),
+        |env_fold, fold_id, fold_range, editor_weak, cx| {
+            let font = ThemeSettings::get_global(cx).buffer_font.clone();
+            let base_color = cx
+                .theme()
+                .syntax()
+                .style_for_name("type")
+                .and_then(|style| style.color)
+                .or_else(|| {
+                    cx.theme()
+                        .syntax()
+                        .style_for_name("keyword")
+                        .and_then(|style| style.color)
+                })
+                .unwrap_or_else(|| cx.theme().colors().text_muted);
+
+            div()
+                .id(fold_id)
+                .font(font)
+                .text_color(base_color)
+                .when(env_fold.pill, |this| {
+                    this.bg(base_color.opacity(0.12))
+                        .hover(|style| style.bg(base_color.opacity(0.20)))
+                        .px(px(4.))
+                        .rounded_xs()
+                })
+                .cursor_pointer()
+                .tooltip(Tooltip::text("Click to expand"))
+                .child(env_fold.label.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| unfold_range(&editor_weak, fold_range.clone(), cx))
+                .into_any_element()
+        },
+        cx,
+    )
+}
+
 fn apply_citation_folds(
     editor: &Entity<Editor>,
     expected_len: usize,
@@ -1150,122 +1268,61 @@ fn apply_citation_folds(
     workspace: &WeakEntity<Workspace>,
     cx: &mut App,
 ) -> bool {
-    let type_id = TypeId::of::<LatexCitationFold>();
-    let display_map = editor.read(cx).display_map.clone();
-    let editor_weak = editor.downgrade();
+    let workspace = workspace.clone();
+    sync_folds::<LatexCitationFold, _>(
+        editor,
+        expected_len,
+        citations,
+        true,
+        |citation| citation.range.clone(),
+        move |citation, fold_id, fold_range, editor_weak, cx| {
+            let workspace = workspace.clone();
+            let bib_target = citation.bib_target.clone();
+            let font = ThemeSettings::get_global(cx).buffer_font.clone();
+            let base_color = if citation.has_missing {
+                cx.theme().status().warning
+            } else {
+                cx.theme()
+                    .syntax()
+                    .style_for_name("link_text")
+                    .and_then(|style| style.color)
+                    .or_else(|| {
+                        cx.theme()
+                            .syntax()
+                            .style_for_name("label")
+                            .and_then(|style| style.color)
+                    })
+                    .unwrap_or_else(|| cx.theme().colors().text_accent)
+            };
 
-    let applied = display_map.update(cx, |display_map, cx| {
-        let snapshot = display_map.snapshot(cx);
-        let buffer_snapshot = snapshot.buffer_snapshot();
-        let buffer_len = buffer_snapshot.len().0;
-        if buffer_len != expected_len && !citations.is_empty() {
-            return false;
-        }
-
-        let existing = snapshot
-            .folds_in_range(MultiBufferOffset(0)..buffer_snapshot.len())
-            .filter_map(|fold| {
-                (fold.placeholder.type_tag == Some(type_id))
-                    .then_some(fold.range.start..fold.range.end)
-            })
-            .collect::<Vec<_>>();
-        if !existing.is_empty() {
-            display_map.remove_folds_with_type(existing, type_id, cx);
-        }
-
-        let creases = citations
-            .iter()
-            .filter_map(|citation| {
-                if citation.range.end > buffer_len || citation.range.start >= citation.range.end {
-                    return None;
-                }
-                let range: Range<Anchor> =
-                    buffer_snapshot.anchor_after(MultiBufferOffset(citation.range.start))
-                        ..buffer_snapshot.anchor_before(MultiBufferOffset(citation.range.end));
-                let label = citation.label.clone();
-                let tooltip = citation.tooltip.clone();
-                let bib_target = citation.bib_target.clone();
-                let has_missing = citation.has_missing;
-                let pill = citation.pill;
-                let editor_weak = editor_weak.clone();
-                let workspace = workspace.clone();
-
-                let placeholder = FoldPlaceholder {
-                    render: Arc::new(move |fold_id, fold_range, cx| {
-                        let editor_weak = editor_weak.clone();
-                        let workspace = workspace.clone();
-                        let bib_target = bib_target.clone();
-                        let font = ThemeSettings::get_global(cx).buffer_font.clone();
-                        let base_color = if has_missing {
-                            cx.theme().status().warning
-                        } else {
-                            cx.theme()
-                                .syntax()
-                                .style_for_name("link_text")
-                                .and_then(|style| style.color)
-                                .or_else(|| {
-                                    cx.theme()
-                                        .syntax()
-                                        .style_for_name("label")
-                                        .and_then(|style| style.color)
-                                })
-                                .unwrap_or_else(|| cx.theme().colors().text_accent)
-                        };
-
-                        div()
-                            .id(fold_id)
-                            .font(font)
-                            .text_color(base_color)
-                            .when(pill, |this| {
-                                this.bg(base_color.opacity(0.14))
-                                    .hover(|style| style.bg(base_color.opacity(0.22)))
-                                    .px(px(2.))
-                                    .rounded_xs()
-                            })
-                            .cursor_pointer()
-                            .tooltip(Tooltip::text(tooltip.clone()))
-                            .child(label.clone())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |event: &ClickEvent, window, cx| {
-                                if event.modifiers().secondary(cx)
-                                    && let Some((path, row)) = bib_target.clone()
-                                {
-                                    jump_to_bib_target(&workspace, path, row, window, cx);
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                                editor_weak
-                                    .update(cx, |editor, cx| {
-                                        editor.unfold_ranges(
-                                            &[fold_range.start..fold_range.end],
-                                            true,
-                                            false,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    })
-                                    .log_err();
-                            })
-                            .into_any_element()
-                    }),
-                    constrain_width: false,
-                    merge_adjacent: false,
-                    type_tag: Some(type_id),
-                    collapsed_text: None,
-                };
-                Some(Crease::simple(range, placeholder))
-            })
-            .collect::<Vec<_>>();
-
-        if !creases.is_empty() {
-            display_map.fold(creases, cx);
-        }
-        true
-    });
-    if applied {
-        editor.update(cx, |_, cx| cx.notify());
-    }
-    applied
+            div()
+                .id(fold_id)
+                .font(font)
+                .text_color(base_color)
+                .when(citation.pill, |this| {
+                    this.bg(base_color.opacity(0.14))
+                        .hover(|style| style.bg(base_color.opacity(0.22)))
+                        .px(px(2.))
+                        .rounded_xs()
+                })
+                .cursor_pointer()
+                .tooltip(Tooltip::text(citation.tooltip.clone()))
+                .child(citation.label.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    if event.modifiers().secondary(cx)
+                        && let Some((path, row)) = bib_target.clone()
+                    {
+                        jump_to_bib_target(&workspace, path, row, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    unfold_range(&editor_weak, fold_range.clone(), cx);
+                })
+                .into_any_element()
+        },
+        cx,
+    )
 }
 
 fn apply_inline_folds(
@@ -1277,219 +1334,163 @@ fn apply_inline_folds(
     root_source: &ProjectPath,
     cx: &mut App,
 ) -> bool {
-    let type_id = TypeId::of::<LatexInlineFold>();
-    let display_map = editor.read(cx).display_map.clone();
-    let editor_weak = editor.downgrade();
-
-    let applied = display_map.update(cx, |display_map, cx| {
-        let snapshot = display_map.snapshot(cx);
-        let buffer_snapshot = snapshot.buffer_snapshot();
-        let buffer_len = buffer_snapshot.len().0;
-        if buffer_len != expected_len && !items.is_empty() {
-            return false;
-        }
-
-        let existing = snapshot
-            .folds_in_range(MultiBufferOffset(0)..buffer_snapshot.len())
-            .filter_map(|fold| {
-                (fold.placeholder.type_tag == Some(type_id))
-                    .then_some(fold.range.start..fold.range.end)
-            })
-            .collect::<Vec<_>>();
-        if !existing.is_empty() {
-            display_map.remove_folds_with_type(existing, type_id, cx);
-        }
-
-        let creases = items
-            .iter()
-            .filter_map(|item| {
-                if item.range.end > buffer_len || item.range.start >= item.range.end {
-                    return None;
-                }
-                let range: Range<Anchor> =
-                    buffer_snapshot.anchor_after(MultiBufferOffset(item.range.start))
-                        ..buffer_snapshot.anchor_before(MultiBufferOffset(item.range.end));
-                let content = item.content.clone();
-                let editor_weak = editor_weak.clone();
-                let workspace = workspace.clone();
-                let project = project.clone();
-                let root_source = root_source.clone();
-
-                let placeholder = FoldPlaceholder {
-                    render: Arc::new(move |fold_id, fold_range, cx| {
-                        let editor_weak = editor_weak.clone();
-                        let workspace = workspace.clone();
-                        let project = project.clone();
-                        let root_source = root_source.clone();
-                        let font = ThemeSettings::get_global(cx).buffer_font.clone();
-                        let mut ref_target: Option<String> = None;
-                        let element = match &content {
-                            InlineContent::Reference {
-                                label,
-                                keys,
-                                page,
-                                has_missing,
-                            } => {
-                                ref_target = keys.first().cloned();
-                                let base_color = if *has_missing {
-                                    cx.theme().status().warning
-                                } else {
-                                    cx.theme()
-                                        .syntax()
-                                        .style_for_name("string.special")
-                                        .and_then(|style| style.color)
-                                        .or_else(|| {
-                                            cx.theme()
-                                                .syntax()
-                                                .style_for_name("enum")
-                                                .and_then(|style| style.color)
-                                        })
-                                        .unwrap_or_else(|| cx.theme().status().success)
-                                };
-                                let keys_joined = keys.join(", ");
-                                let tooltip = match (has_missing, page) {
-                                    (true, _) => {
-                                        format!("{keys_joined} · undefined label · Click to edit")
-                                    }
-                                    (false, Some(page)) => {
-                                        format!(
-                                            "{keys_joined} · p. {page} · Click to edit · Cmd+click to jump"
-                                        )
-                                    }
-                                    (false, None) => {
-                                        format!("{keys_joined} · Click to edit · Cmd+click to jump")
-                                    }
-                                };
-                                div()
-                                    .id(fold_id)
-                                    .font(font)
-                                    .text_color(base_color)
-                                    .bg(base_color.opacity(0.14))
-                                    .hover(|style| style.bg(base_color.opacity(0.22)))
-                                    .px(px(2.))
-                                    .rounded_xs()
-                                    .tooltip(Tooltip::text(tooltip))
-                                    .child(SharedString::from(label.clone()))
-                            }
-                            InlineContent::Heading {
-                                level,
-                                number,
-                                title,
-                            } => {
-                                let base_color = cx
-                                    .theme()
+    let workspace = workspace.clone();
+    let project = project.clone();
+    let root_source = root_source.clone();
+    sync_folds::<LatexInlineFold, _>(
+        editor,
+        expected_len,
+        items,
+        true,
+        |item| item.range.clone(),
+        move |item, fold_id, fold_range, editor_weak, cx| {
+            let workspace = workspace.clone();
+            let project = project.clone();
+            let root_source = root_source.clone();
+            let font = ThemeSettings::get_global(cx).buffer_font.clone();
+            let mut ref_target: Option<String> = None;
+            let element = match &item.content {
+                InlineContent::Reference {
+                    label,
+                    keys,
+                    page,
+                    has_missing,
+                } => {
+                    ref_target = keys.first().cloned();
+                    let base_color = if *has_missing {
+                        cx.theme().status().warning
+                    } else {
+                        cx.theme()
+                            .syntax()
+                            .style_for_name("string.special")
+                            .and_then(|style| style.color)
+                            .or_else(|| {
+                                cx.theme()
                                     .syntax()
-                                    .style_for_name("title")
+                                    .style_for_name("enum")
                                     .and_then(|style| style.color)
-                                    .or_else(|| {
-                                        cx.theme()
-                                            .syntax()
-                                            .style_for_name("keyword")
-                                            .and_then(|style| style.color)
-                                    })
-                                    .unwrap_or_else(|| cx.theme().colors().text_accent);
-                                let display = match number {
-                                    Some(number) => format!("{number}  {title}"),
-                                    None => title.clone(),
-                                };
-                                let tint = if *level <= 2 { 0.10 } else { 0.06 };
-                                div()
-                                    .id(fold_id)
-                                    .font(font)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(base_color)
-                                    .bg(base_color.opacity(tint))
-                                    .hover(|style| style.bg(base_color.opacity(tint + 0.08)))
-                                    .px(px(3.))
-                                    .rounded_xs()
-                                    .child(SharedString::from(display))
-                            }
-                            InlineContent::Item { label } => {
-                                let accent = cx.theme().colors().text_accent;
-                                match label {
-                                    Some(label) => div()
-                                        .id(fold_id)
-                                        .font(font)
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(accent)
-                                        .child(SharedString::from(label.clone())),
-                                    None => div()
-                                        .id(fold_id)
-                                        .font(font)
-                                        .text_color(accent)
-                                        .child("•"),
-                                }
-                            }
-                            InlineContent::Formatted { runs } => {
-                                let text_color = cx.theme().colors().text;
-                                let code_bg = cx.theme().colors().element_background;
-                                h_flex()
-                                    .id(fold_id)
-                                    .font(font)
-                                    .text_color(text_color)
-                                    .children(runs.iter().map(|run| {
-                                        div()
-                                            .when(run.bold, |this| {
-                                                this.font_weight(FontWeight::BOLD)
-                                            })
-                                            .when(run.italic, |this| this.italic())
-                                            .when(run.underline, |this| this.underline())
-                                            .when(run.monospace, |this| {
-                                                this.bg(code_bg).px(px(2.)).rounded_xs()
-                                            })
-                                            .child(SharedString::from(run.text.clone()))
-                                    }))
-                            }
-                        };
-
-                        element
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |event: &ClickEvent, window, cx| {
-                                if event.modifiers().secondary(cx)
-                                    && let Some(target_key) = ref_target.clone()
-                                {
-                                    jump_to_label(
-                                        &workspace,
-                                        &project,
-                                        root_source.clone(),
-                                        target_key,
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                                editor_weak
-                                    .update(cx, |editor, cx| {
-                                        editor.unfold_ranges(
-                                            &[fold_range.start..fold_range.end],
-                                            true,
-                                            false,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    })
-                                    .log_err();
                             })
-                            .into_any_element()
-                    }),
-                    constrain_width: false,
-                    merge_adjacent: false,
-                    type_tag: Some(type_id),
-                    collapsed_text: None,
-                };
-                Some(Crease::simple(range, placeholder))
-            })
-            .collect::<Vec<_>>();
+                            .unwrap_or_else(|| cx.theme().status().success)
+                    };
+                    let keys_joined = keys.join(", ");
+                    let tooltip = match (has_missing, page) {
+                        (true, _) => format!("{keys_joined} · undefined label · Click to edit"),
+                        (false, Some(page)) => {
+                            format!(
+                                "{keys_joined} · p. {page} · Click to edit · Cmd+click to jump"
+                            )
+                        }
+                        (false, None) => {
+                            format!("{keys_joined} · Click to edit · Cmd+click to jump")
+                        }
+                    };
+                    div()
+                        .id(fold_id)
+                        .font(font)
+                        .text_color(base_color)
+                        .bg(base_color.opacity(0.14))
+                        .hover(|style| style.bg(base_color.opacity(0.22)))
+                        .px(px(2.))
+                        .rounded_xs()
+                        .tooltip(Tooltip::text(tooltip))
+                        .child(SharedString::from(label.clone()))
+                }
+                InlineContent::Heading {
+                    level,
+                    number,
+                    title,
+                } => {
+                    let base_color = cx
+                        .theme()
+                        .syntax()
+                        .style_for_name("title")
+                        .and_then(|style| style.color)
+                        .or_else(|| {
+                            cx.theme()
+                                .syntax()
+                                .style_for_name("keyword")
+                                .and_then(|style| style.color)
+                        })
+                        .unwrap_or_else(|| cx.theme().colors().text_accent);
+                    let display = match number {
+                        Some(number) => format!("{number}  {title}"),
+                        None => title.clone(),
+                    };
+                    let tint = if *level <= 2 { 0.10 } else { 0.06 };
+                    div()
+                        .id(fold_id)
+                        .font(font)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(base_color)
+                        .bg(base_color.opacity(tint))
+                        .hover(|style| style.bg(base_color.opacity(tint + 0.08)))
+                        .px(px(3.))
+                        .rounded_xs()
+                        .child(SharedString::from(display))
+                }
+                InlineContent::Item { label } => {
+                    let accent = cx.theme().colors().text_accent;
+                    match label {
+                        Some(label) => div()
+                            .id(fold_id)
+                            .font(font)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent)
+                            .child(SharedString::from(label.clone())),
+                        None => div()
+                            .id(fold_id)
+                            .font(font)
+                            .text_color(accent)
+                            .child("•"),
+                    }
+                }
+                InlineContent::Formatted { runs } => {
+                    let text_color = cx.theme().colors().text;
+                    let code_bg = cx.theme().colors().element_background;
+                    h_flex()
+                        .id(fold_id)
+                        .font(font)
+                        .text_color(text_color)
+                        .children(runs.iter().map(|run| {
+                            div()
+                                .when(run.bold, |this| this.font_weight(FontWeight::BOLD))
+                                .when(run.italic, |this| this.italic())
+                                .when(run.underline, |this| this.underline())
+                                .when(run.monospace, |this| {
+                                    this.bg(code_bg).px(px(2.)).rounded_xs()
+                                })
+                                .child(SharedString::from(run.text.clone()))
+                        }))
+                }
+                InlineContent::Symbol { glyph } => div()
+                    .id(fold_id)
+                    .font(font)
+                    .text_color(cx.theme().colors().text)
+                    .child(*glyph),
+            };
 
-        if !creases.is_empty() {
-            display_map.fold(creases, cx);
-        }
-        true
-    });
-    if applied {
-        editor.update(cx, |_, cx| cx.notify());
-    }
-    applied
+            element
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    if event.modifiers().secondary(cx)
+                        && let Some(target_key) = ref_target.clone()
+                    {
+                        jump_to_label(
+                            &workspace,
+                            &project,
+                            root_source.clone(),
+                            target_key,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                        return;
+                    }
+                    unfold_range(&editor_weak, fold_range.clone(), cx);
+                })
+                .into_any_element()
+        },
+        cx,
+    )
 }

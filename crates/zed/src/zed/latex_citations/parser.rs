@@ -19,6 +19,7 @@ pub(crate) struct InlineOptions {
     pub references: bool,
     pub headings_and_items: bool,
     pub formatting: bool,
+    pub symbols: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,9 @@ pub(crate) enum InlineContent {
     },
     Formatted {
         runs: Vec<StyledRun>,
+    },
+    Symbol {
+        glyph: &'static str,
     },
 }
 
@@ -1483,7 +1487,11 @@ pub(crate) fn parse_inline_conceals(
     options: InlineOptions,
     labels: &HashMap<String, AuxLabel>,
 ) -> Vec<InlineConceal> {
-    if !options.references && !options.headings_and_items && !options.formatting {
+    if !options.references
+        && !options.headings_and_items
+        && !options.formatting
+        && !options.symbols
+    {
         return Vec::new();
     }
 
@@ -1506,9 +1514,15 @@ pub(crate) fn parse_inline_conceals(
         }
 
         let Some(relative) = text[cursor..].find(['%', '\\']) else {
+            if options.symbols && in_body {
+                push_dash_symbols(text, cursor, text.len(), &mut conceals);
+            }
             break;
         };
         let start = cursor + relative;
+        if options.symbols && in_body {
+            push_dash_symbols(text, cursor, start, &mut conceals);
+        }
         let slice = &text[start..];
 
         if slice.starts_with('%') {
@@ -1524,7 +1538,21 @@ pub(crate) fn parse_inline_conceals(
             .take_while(u8::is_ascii_alphabetic)
             .count();
         if name_len == 0 {
-            let step = after_slash.chars().next().map_or(0, char::len_utf8);
+            let escaped = after_slash.chars().next();
+            let step = escaped.map_or(0, char::len_utf8);
+            if options.symbols && in_body {
+                let glyph = match escaped {
+                    Some('&') => Some("&"),
+                    Some('%') => Some("%"),
+                    _ => None,
+                };
+                if let Some(glyph) = glyph {
+                    conceals.push(InlineConceal {
+                        range: start..start + 1 + step,
+                        content: InlineContent::Symbol { glyph },
+                    });
+                }
+            }
             cursor = start + 1 + step;
             continue;
         }
@@ -1670,10 +1698,83 @@ pub(crate) fn parse_inline_conceals(
             continue;
         }
 
+        if options.symbols
+            && !starred
+            && let Some(glyph) = symbol_glyph(name)
+        {
+            conceals.push(InlineConceal {
+                range: start..position,
+                content: InlineContent::Symbol { glyph },
+            });
+            cursor = position;
+            continue;
+        }
+
         cursor = position;
     }
 
     conceals
+}
+
+fn push_dash_symbols(text: &str, range_start: usize, range_end: usize, out: &mut Vec<InlineConceal>) {
+    let slice = &text[range_start..range_end];
+    let bytes = slice.as_bytes();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() && out.len() < MAX_INLINE_CONCEALS {
+        if bytes[index] == b'-' && bytes[index + 1] == b'-' {
+            let mut run_end = index + 2;
+            while run_end < bytes.len() && bytes[run_end] == b'-' {
+                run_end += 1;
+            }
+            let run_len = run_end - index;
+            if run_len == 3 {
+                out.push(InlineConceal {
+                    range: range_start + index..range_start + run_end,
+                    content: InlineContent::Symbol { glyph: "—" },
+                });
+            } else if run_len == 2 {
+                out.push(InlineConceal {
+                    range: range_start + index..range_start + run_end,
+                    content: InlineContent::Symbol { glyph: "–" },
+                });
+            }
+            index = run_end;
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn symbol_glyph(name: &str) -> Option<&'static str> {
+    match name {
+        "ldots" | "dots" => Some("…"),
+        "textdegree" => Some("°"),
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "epsilon" => Some("ε"),
+        "theta" => Some("θ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "pi" => Some("π"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "phi" => Some("φ"),
+        "omega" => Some("ω"),
+        "rightarrow" | "to" => Some("→"),
+        "leftarrow" => Some("←"),
+        "Rightarrow" => Some("⇒"),
+        "Leftrightarrow" => Some("⇔"),
+        "leq" | "le" => Some("≤"),
+        "geq" | "ge" => Some("≥"),
+        "neq" | "ne" => Some("≠"),
+        "approx" => Some("≈"),
+        "times" => Some("×"),
+        "pm" => Some("±"),
+        "infty" => Some("∞"),
+        _ => None,
+    }
 }
 
 fn format_reference(
@@ -2138,6 +2239,7 @@ See \cref{fig:arch}, \eqref{eq:loss}, \pageref{sec:intro}, and \ref{missing:key}
                 references: true,
                 headings_and_items: true,
                 formatting: true,
+                symbols: false,
             },
             &labels,
         );
@@ -2213,5 +2315,36 @@ See \cref{fig:arch}, \eqref{eq:loss}, \pageref{sec:intro}, and \ref{missing:key}
         let envs = parse_foldable_environments(&tex);
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].caption.as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn finds_labels_bib_rows_and_symbols() {
+        let bib = "\n@article{first,\n  author = {A},\n}\n\n@book{second,\n  author = {B},\n}\n";
+        let entries = parse_bibtex(bib);
+        assert_eq!(entries.get("first").map(|entry| entry.row), Some(1));
+        assert_eq!(entries.get("second").map(|entry| entry.row), Some(5));
+
+        let tex = "\\begin{document}\n% \\label{fig:x}\nline 2\n\\label{fig:x}\nA---B, 1--2, R \\& D, 100\\%, $\\alpha \\rightarrow \\infty$ \\ldots\n\\end{document}\n";
+        assert_eq!(find_label_row(tex, "fig:x"), Some(3));
+        assert_eq!(find_label_row(tex, "missing"), None);
+
+        let symbols = parse_inline_conceals(
+            tex,
+            InlineOptions {
+                references: false,
+                headings_and_items: false,
+                formatting: false,
+                symbols: true,
+            },
+            &HashMap::new(),
+        );
+        let glyphs: Vec<&str> = symbols
+            .iter()
+            .filter_map(|item| match item.content {
+                InlineContent::Symbol { glyph } => Some(glyph),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(glyphs, vec!["—", "–", "&", "%", "α", "→", "∞", "…"]);
     }
 }

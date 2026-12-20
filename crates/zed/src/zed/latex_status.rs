@@ -16,10 +16,11 @@ use workspace::{HideStatusItem, ItemHandle, StatusItemView, Workspace};
 use super::{
     latex::{UPDATE_DELAY, build_or_preview, read_source, resolve_path, resolve_root, source_path},
     latex_citations::{
-        CitationSettings, FoldEnvironmentAtCursor, ToggleCitationConcealment, ToggleCitationPill,
-        ToggleEnvironmentFoldLineCount, ToggleEnvironmentFoldPill, ToggleEnvironmentFolds,
-        ToggleFormattingConcealment, ToggleHeadingAndItemConcealment, ToggleNumericCitations,
-        ToggleReferenceConcealment,
+        CitationSettings, FoldEnvironmentAtCursor, LatexDiagnostics, ToggleCitationConcealment,
+        ToggleCitationPill, ToggleEnvironmentFoldLineCount, ToggleEnvironmentFoldPill,
+        ToggleEnvironmentFolds, ToggleFormattingConcealment, ToggleHeadingAndItemConcealment,
+        ToggleNumericCitations, ToggleReferenceConcealment, ToggleSymbolConcealment,
+        UnfoldAllEnvironments,
         parser::{count_latex_words, parse_includes},
     },
 };
@@ -189,6 +190,10 @@ impl Render for LatexStatus {
             let unit = if pages == 1 { "p." } else { "pp." };
             text.push_str(&format!(" · {} {unit}", format_with_commas(pages)));
         }
+        let unresolved = LatexDiagnostics::get(cx).unresolved_count;
+        if unresolved > 0 {
+            text.push_str(&format!(" · {unresolved} ?"));
+        }
 
         let workspace = self.workspace.clone();
         let active_source = self.active_source.clone();
@@ -252,6 +257,11 @@ impl Render for LatexStatus {
                             settings.conceal_formatting,
                             ToggleFormattingConcealment,
                         ))
+                        .item(toggle_entry(
+                            "Conceal Symbols",
+                            settings.conceal_symbols,
+                            ToggleSymbolConcealment,
+                        ))
                         .separator()
                         .item(toggle_entry(
                             "Fold Tables / Figures / TikZ",
@@ -274,6 +284,16 @@ impl Render for LatexStatus {
                                 .handler(|window, cx| {
                                     window.dispatch_action(
                                         FoldEnvironmentAtCursor.boxed_clone(),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .item(
+                            ContextMenuEntry::new("Unfold All Environments")
+                                .action(UnfoldAllEnvironments.boxed_clone())
+                                .handler(|window, cx| {
+                                    window.dispatch_action(
+                                        UnfoldAllEnvironments.boxed_clone(),
                                         cx,
                                     );
                                 }),
